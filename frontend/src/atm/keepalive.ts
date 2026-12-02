@@ -199,7 +199,7 @@ class KeepAliveService {
         this.patch({
           hostStatus: hr.ok ? 'ONLINE' : 'OFFLINE',
           hostLatencyMs: hr.ok ? hr.ms : null,
-          history: [...this.state.history, { ts: nowStamp(), ok: hr.ok, ms: hr.ms, target: 'HOST', status: hr.status }].slice(-24)
+          history: [...this.state.history, { ts: nowStamp(), ok: hr.ok, ms: hr.ms, target: 'HOST' as const, status: hr.status }].slice(-24) // [atm_keepalive_ts_fix]
         });
       }
     } finally {
