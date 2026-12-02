@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: ncr-aptra-ndc-atm-backend
+    env: python
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: HOST_MODE
+        value: HYBRID
+      - key: BAOBAB_HOST_URL
+        value: http://127.0.0.1:8000
+      - key: SOFT_HSM_URL
+        value: http://127.0.0.1:8001

@@ -1,0 +1,1953 @@
+import type {
+  AtmState,
+  CardInfo,
+  Cassette,
+  CashLogRow,
+  DepositState,
+  FaultId,
+  FdkId,
+  HostState,
+  JournalRow,
+  KeyEntry,
+  Mode,
+  Phase,
+  ReceiptRecord,
+  TraceRow,
+  WalletCard
+} from './types';
+import { bdt, maskPan, nowStamp, readable, toFramedHex } from './util';
+import { encryptPin, enforceDesOddParity, isHex, kcv, tdesEcb, xorHex } from './crypto';
+import {
+  buildRequest11,
+  buildStatus22,
+  buildTermCmd1,
+  buildUnsol12,
+  macOk,
+  parseReply4,
+  summarise,
+  type Reply4
+} from './ndc';
+import { DEFAULT_TAK, DEFAULT_TMK, DEFAULT_TPK, HttpHost, LocalHost, defaultHostState, type HostAdapter } from './host';
+import { sound } from './sound';
+import {
+  DEFAULT_CAPACITY,
+  DEPOSIT_DENOMS,
+  MAX_DEPOSIT_NOTES,
+  buildSupplyInfo,
+  cassetteStatusCode,
+  countOfNotes,
+  encodeDepositNotes,
+  parseStacking,
+  planDeposit,
+  statusLabel,
+  totalOfNotes,
+  type SupplyCassette
+} from './cash';
+import { buildReceipt } from './receipt';
+import { EmvKernel, emptySession } from './emvCcdKernel'; // [atm_chip]
+const EMV_TXN_TYPE: Record<string, string> = { PV: '31', WD: '01', DEP: '21', BAL: '31', MINI: '31', PIN: '90' }; // EMV tag 9C
+import { tdesCbcEncryptText } from './crypto';
+import { EmvCardKernel } from './emvKernel';
+
+const STORE_KEY = 'qcash-atm3d.v2';
+const IDLE_MS = 45000;
+const CARD_TAKE_MS = 25000;
+const CASH_TAKE_MS = 25000;
+const RECEIPT_TAKE_MS = 20000;
+export const FAST_CASH = [500, 1000, 2000, 5000];
+
+type TxKind = 'PV' | 'WD' | 'DEP' | 'BAL' | 'PIN' | 'MINI';
+
+interface Persisted {
+  atmId?: string;
+  bankName?: string;
+  terminalName?: string;
+  location?: string;
+  city?: string;
+  luno?: string;
+  cassettes: Cassette[];
+  rejectBin: number;
+  cashLog: CashLogRow[];
+  journal: JournalRow[];
+  keys: AtmState['keys'];
+  host: HostState;
+  retained: string[];
+  txCount: number;
+  hostMode: 'LOCAL' | 'HTTP';
+  hostUrl: string;
+  wallet?: WalletCard[];
+  tek?: { clear: string; kcv: string } | null;
+  depositBin?: Record<number, number>;
+  receipts?: ReceiptRecord[];
+}
+
+function defaultCassettes(): Cassette[] {
+  const mk = (id: number, label: string, denom: number, count: number, low: number): Cassette => ({
+    id,
+    label,
+    denom,
+    count,
+    initial: count,
+    dispensed: 0,
+    low,
+    capacity: DEFAULT_CAPACITY,
+    deposited: 0,
+    disabled: false
+  });
+  return [
+    mk(1, 'CASSETTE 1', 1000, 2000, 100),
+    mk(2, 'CASSETTE 2', 500, 2000, 100),
+    mk(3, 'CASSETTE 3', 500, 1500, 100),
+    mk(4, 'CASSETTE 4', 100, 2500, 150)
+  ];
+}
+
+function defaultKeys(): AtmState['keys'] {
+  const t = nowStamp();
+  const mk = (name: KeyEntry['name'], clear: string, method: string): KeyEntry => ({
+    name,
+    clear,
+    kcv: kcv(clear),
+    valid: true,
+    method,
+    updated: t
+  });
+  return {
+    TMK: mk('TMK', DEFAULT_TMK, 'FACTORY DEFAULT'),
+    TPK: mk('TPK', DEFAULT_TPK, 'FACTORY DEFAULT'),
+    TAK: mk('TAK', DEFAULT_TAK, 'FACTORY DEFAULT')
+  };
+}
+
+export class AtmEngine {
+  private state: AtmState;
+  private listeners = new Set<() => void>();
+  private timers = new Map<string, number>();
+  private nextId = 1;
+
+  host: LocalHost;
+  private remote: HttpHost;
+  private emvKernel: EmvCardKernel | null = null;
+
+  private ctx = {
+    session: 0,
+    pinBuf: '',
+    pinBlockA: '',
+    newPin1: '',
+    newPin2: '',
+    coord: 0,
+    serial: '',
+    pending: null as Reply4 | null,
+    receiptLines: [] as string[],
+    printReceipt: false,
+    afterCard: 'END' as 'CASH' | 'RECEIPT' | 'END',
+    lastKind: 'PV' as TxKind,
+    amount: 0,
+    supplyFlags: {} as Record<number, string>,
+    depNotes: {} as Record<number, number>,
+    afterReturn: null as (() => void) | null,
+    dispensed: [] as { denom: number; count: number }[],
+    deposited: [] as { denom: number; count: number }[],
+    lastTitle: 'RECEIPT',
+    emv: null as EmvKernel | null, // [atm_chip]
+    emvActive: false,
+    entryMode: '02' as '05' | '80' | '02'
+  };
+
+  constructor() {
+    const saved = this.load();
+    this.host = new LocalHost(saved?.host ?? defaultHostState());
+    this.host.onChange = () => this.persist();
+    const initialHostUrl = saved?.hostUrl ?? 'http://127.0.0.1:8000';
+    this.remote = new HttpHost(initialHostUrl);
+    this.state = {
+      atmId: saved?.atmId ?? 'BASIA001',
+      bankName: saved?.bankName ?? 'BANK ASIA PLC',
+      terminalName: saved?.terminalName ?? 'Bank Asia Corporate Branch ATM-01',
+      location: saved?.location ?? 'Bank Asia Tower, Karwan Bazar',
+      city: saved?.city ?? 'Dhaka',
+      luno: saved?.luno ?? '001',
+      mode: 'IN_SERVICE',
+      phase: 'IDLE',
+      banner: '',
+      card: null,
+      cardSlot: 'EMPTY',
+      pinLen: 0,
+      amount: '',
+      newPinLen: 0,
+      result: null,
+      info: null,
+      dispenser: { status: 'IDLE', notes: [], id: 0, kind: 'DISPENSE', picked: [0, 0, 0, 0], startedAt: 0, durationMs: 0 },
+      deposit: { status: 'IDLE', notes: {}, rejected: 0, id: 0, startedAt: 0 },
+      depositBin: saved?.depositBin ?? {},
+      wallet: saved?.wallet ?? [],
+      chip: emptySession(), // [atm_chip]
+      chipFail: false,
+      tek: saved?.tek ?? null,
+      receipt: { status: 'NONE', lines: [], rows: [], cols: 32, id: 0 },
+      receipts: saved?.receipts ?? [],
+      cassettes: (saved?.cassettes ?? defaultCassettes()).map((c) => ({
+        ...c,
+        capacity: c.capacity ?? DEFAULT_CAPACITY,
+        deposited: c.deposited ?? 0,
+        disabled: c.disabled ?? false
+      })),
+      rejectBin: saved?.rejectBin ?? 0,
+      cashLog: saved?.cashLog ?? [],
+      journal: saved?.journal ?? [],
+      trace: [],
+      keys: saved?.keys ?? defaultKeys(),
+      faults: { CASH_JAM: false, PRINTER_PAPER: false, CARD_READER: false, HOST_DOWN: false, DEPOSIT_JAM: false },
+      retained: saved?.retained ?? [],
+      hostMode: saved?.hostMode ?? 'HTTP',
+      hostUrl: initialHostUrl,
+      hostOnline: true,
+      txCount: saved?.txCount ?? 0,
+      emv: null,
+      emvHistory: []
+    };
+    const maxId = Math.max(0, ...this.state.journal.map((j) => j.id), ...this.state.cashLog.map((c) => c.id));
+    this.nextId = maxId + 1;
+    this.log('INFO', `TERMINAL POWER-UP - APTRA ADVANCE NDC [${this.state.atmId} / LUNO ${this.state.luno}]`);
+    this.sendUnsolicited('A', '0', '00', '1', 'Power-up / cold start');
+    this.reportSupplies('POWER-UP');
+  }
+
+  subscribe = (l: () => void) => {
+    this.listeners.add(l);
+    return () => {
+      this.listeners.delete(l);
+    };
+  };
+  getState = () => this.state;
+
+  private patch(p: Partial<AtmState>) {
+    this.state = { ...this.state, ...p };
+    this.listeners.forEach((l) => l());
+  }
+
+  private load(): Persisted | null {
+    try {
+      const raw = localStorage.getItem(STORE_KEY);
+      return raw ? (JSON.parse(raw) as Persisted) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private persist() {
+    try {
+      const s = this.state;
+      const data: Persisted = {
+        atmId: s.atmId,
+        bankName: s.bankName,
+        terminalName: s.terminalName,
+        location: s.location,
+        city: s.city,
+        luno: s.luno,
+        cassettes: s.cassettes,
+        rejectBin: s.rejectBin,
+        cashLog: s.cashLog.slice(-300),
+        journal: s.journal.slice(-400),
+        keys: s.keys,
+        host: this.host.state,
+        retained: s.retained,
+        txCount: s.txCount,
+        hostMode: s.hostMode,
+        hostUrl: s.hostUrl,
+        wallet: s.wallet,
+        tek: s.tek,
+        depositBin: s.depositBin,
+        receipts: s.receipts.slice(0, 20)
+      };
+      localStorage.setItem(STORE_KEY, JSON.stringify(data));
+    } catch {
+      /* storage unavailable */
+    }
+  }
+
+  private setTimer(name: string, ms: number, fn: () => void) {
+    this.clearTimer(name);
+    this.timers.set(name, window.setTimeout(fn, ms));
+  }
+  private clearTimer(name: string) {
+    const t = this.timers.get(name);
+    if (t !== undefined) window.clearTimeout(t);
+    this.timers.delete(name);
+  }
+  private clearAllTimers() {
+    this.timers.forEach((t) => window.clearTimeout(t));
+    this.timers.clear();
+  }
+
+  log(level: JournalRow['level'], text: string) {
+    const row: JournalRow = { id: this.nextId++, ts: nowStamp(), level, text };
+    this.patch({ journal: [...this.state.journal, row].slice(-500) });
+    this.persist();
+  }
+
+  private addTrace(dir: TraceRow['dir'], raw: string) {
+    const { cls, summary } = summarise(raw);
+    const row: TraceRow = { id: this.nextId++, ts: nowStamp(), dir, cls, summary, raw: readable(raw), hex: toFramedHex(raw) };
+    this.patch({ trace: [...this.state.trace, row].slice(-150) });
+  }
+
+  private addCash(row: Omit<CashLogRow, 'id' | 'ts'>) {
+    this.patch({ cashLog: [...this.state.cashLog, { ...row, id: this.nextId++, ts: nowStamp() }].slice(-300) });
+    this.persist();
+  }
+
+  private tak() {
+    return this.state.keys.TAK.clear;
+  }
+
+  private adapter(): HostAdapter {
+    this.host.offline = this.state.faults.HOST_DOWN;
+    this.remote.url = this.state.hostUrl;
+    return this.state.hostMode === 'HTTP' ? this.remote : this.host;
+  }
+
+  private sendUnsolicited(dev: string, sev: string, diag: string, sup: string, label: string) {
+    const raw = buildUnsol12(this.state.luno, dev, sev, diag, sup, this.tak());
+    this.addTrace('ATM→HOST', raw);
+    this.log(sev === '0' ? 'INFO' : 'WARN', `UNSOLICITED 12 [${dev}] ${label}`);
+    void this.adapter().send(raw, { atmId: this.state.atmId, luno: this.state.luno });
+  }
+
+  private sendStatus22(desc: string, info: string) {
+    const raw = buildStatus22(this.state.luno, desc, info, this.tak());
+    this.addTrace('ATM→HOST', raw);
+    void this.adapter().send(raw, { atmId: this.state.atmId, luno: this.state.luno });
+  }
+
+  private setPhase(p: Phase) {
+    this.patch({ phase: p });
+    const interactive: Phase[] = ['PIN', 'MENU', 'AMOUNT', 'DEPOSIT', 'OLDPIN', 'NEWPIN', 'NEWPIN2', 'INFO', 'RESULT'];
+    if (interactive.includes(p) && this.state.cardSlot === 'INSIDE') this.armIdle();
+    else this.clearTimer('idle');
+  }
+
+  private armIdle() {
+    this.setTimer('idle', IDLE_MS, () => {
+      if (this.state.cardSlot !== 'INSIDE') return;
+      this.log('WARN', 'CUSTOMER TIMEOUT');
+      this.patch({ banner: 'TIMEOUT' });
+      this.ctx.printReceipt = false;
+      this.exit();
+    });
+  }
+
+  private resetSession() {
+    this.ctx.session += 1;
+    this.ctx.pinBuf = '';
+    this.ctx.pinBlockA = '';
+    this.ctx.newPin1 = '';
+    this.ctx.newPin2 = '';
+    this.ctx.pending = null;
+    this.ctx.receiptLines = [];
+    this.ctx.printReceipt = false;
+    this.ctx.afterCard = 'END';
+    this.ctx.amount = 0;
+    this.ctx.depNotes = {};
+    this.ctx.dispensed = [];
+    this.ctx.deposited = [];
+    this.ctx.afterReturn = null;
+    this.emvKernel = null;
+    this.ctx.emv = null; // [atm_chip]
+    this.ctx.emvActive = false;
+    this.ctx.entryMode = '02';
+    this.patch({ pinLen: 0, amount: '', newPinLen: 0, result: null, info: null, banner: '', emv: null, chip: emptySession() });
+  }
+
+  private toIdle() {
+    this.clearAllTimers();
+    this.resetSession();
+    this.patch({
+      phase: 'IDLE',
+      card: null,
+      cardSlot: 'EMPTY',
+      dispenser: { ...this.state.dispenser, status: 'IDLE', notes: [], picked: [0, 0, 0, 0] },
+      deposit: { status: 'IDLE', notes: {}, rejected: 0, id: this.state.deposit.id, startedAt: 0 },
+      receipt: { ...this.state.receipt, status: 'NONE', lines: [], rows: [] }
+    });
+  }
+
+  private finish() {
+    this.clearTimer('idle');
+    this.setPhase('THANKS');
+    this.setTimer('thanks', 2600, () => this.toIdle());
+  }
+
+  insertCard(pan: string) {
+    const s = this.state;
+    if (s.mode !== 'IN_SERVICE' || s.phase !== 'IDLE' || s.cardSlot !== 'EMPTY') {
+      sound.error();
+      return;
+    }
+    if (s.retained.includes(pan)) return;
+    const acct = this.host.state.accounts.find((a) => a.pan === pan);
+    const fav = s.wallet.find((w) => w.pan === pan);
+    const who = fav ?? acct;
+    if (!who) return;
+    this.resetSession();
+    const card: CardInfo = {
+      pan,
+      name: who.name,
+      expiry: who.expiry,
+      // with a host-issued CVV the track carries it (CVV1 under the CVK); otherwise the old filler
+      track2: `;${pan}=${who.expiry}201${(fav?.track2dd && fav.track2dd.length >= 8 ? fav.track2dd : `${pan.slice(-4)}00000`)}?`
+    };
+    // [atm_chip] a card with a host CCD chip is read like a production ATM (PSE/AID, GPO, READ RECORD) in afterCardRead()
+    if (fav?.chip) {
+      this.ctx.emv = new EmvKernel(fav.chip);
+      this.ctx.entryMode = '05';
+    }
+    this.patch({ card, cardSlot: 'INSERTING', phase: 'CARD_READ', chip: this.ctx.emv ? { ...emptySession(), reader: 'READING', entryMode: '05' } : emptySession() });
+    this.log('INFO', `CARD INSERTED ${maskPan(pan)} ON ATM ${s.atmId}`);
+    sound.cardMove();
+    this.setTimer('cardread', 1700, () => this.afterCardRead());
+  }
+
+  private async afterCardRead() {
+    if (this.state.faults.CARD_READER) {
+      this.log('ERR', 'CARD READER ERROR - UNABLE TO READ TRACK 2');
+      this.sendUnsolicited('D', '2', '03', '1', 'Card reader read error');
+      this.capture('CARD READER ERROR');
+      return;
+    }
+    this.patch({ cardSlot: 'INSIDE' });
+    // [atm_emv_atc_sync] Always read the card chip's authoritative ATC & state from the card record (not stale terminal cache)
+    if (this.state.card && this.state.hostMode === 'HTTP') {
+      const pan = this.state.card.pan;
+      const base = this.state.hostUrl.replace(/\/$/, '');
+      const ctl = new AbortController();
+      const tm = window.setTimeout(() => ctl.abort(), 3000);
+      try {
+        const res = await fetch(`${base}/api/atm-terminals/card-lookup/${encodeURIComponent(pan)}`, { signal: ctl.signal });
+        if (res.ok) {
+          const d = await res.json();
+          if (d?.chip) {
+            this.ctx.emv = new EmvKernel(d.chip);
+            this.ctx.entryMode = '05';
+            this.patch({
+              wallet: this.state.wallet.map((w) =>
+                w.pan === pan ? { ...w, chip: d.chip, ...(d.track2_dd ? { track2dd: d.track2_dd } : {}) } : w
+              )
+            });
+            this.persist();
+          }
+        }
+      } catch {
+        /* offline fallback: keep cached wallet chip */
+      } finally {
+        window.clearTimeout(tm);
+      }
+    }
+    if (this.ctx.emv) {   // [atm_chip] [atm_chip_sync] auto-sync active HSM provider chip key from Host before reading
+      if (this.state.hostMode === 'HTTP' && this.state.card && !this.state.chipFail) {
+        try {
+          const lk = await this.lookupCard(this.state.card.pan);
+          if (lk.ok && lk.card?.chip) {
+            const prevAtc = this.ctx.emv.chip.state.atc ?? 0;
+            const hostAtc = lk.card.chip.state?.atc ?? 0;
+            const mergedChip = { ...lk.card.chip, state: { ...lk.card.chip.state, atc: Math.max(prevAtc, hostAtc) } };
+            this.ctx.emv = new EmvKernel(mergedChip);
+            const panNow = this.state.card.pan;
+            this.patch({ wallet: this.state.wallet.map((w) => (w.pan === panNow ? { ...w, chip: mergedChip } : w)) });
+            this.persist();
+          }
+        } catch { /* keep cached wallet chip */ }
+      }
+      const k = this.ctx.emv;
+      const rd = this.state.chipFail ? null : k.readCard();
+      if (rd && this.state.card) {
+        this.ctx.emvActive = true;
+        this.patch({ card: { ...this.state.card, track2: rd.track2 }, chip: { ...k.snap } });
+        this.log('INFO', `CHIP READ OK - ${k.snap.card?.label} AID ${k.snap.card?.aid}, TRACK 2 EQUIVALENT FROM CHIP, ATC ${k.chip.state.atc}`);
+        this.setPhase('PIN');
+        return;
+      }
+      const why = this.state.chipFail ? 'chip failure simulated' : k.snap.error || 'chip could not be read';
+      this.ctx.emv = null;
+      this.ctx.emvActive = false;
+      this.ctx.entryMode = '80';
+      this.patch({ chip: { ...emptySession(), reader: 'FALLBACK', entryMode: '80', error: `Chip unusable (${why}) - magstripe fallback`, apdu: k.snap.apdu, steps: [...k.snap.steps, { n: k.snap.steps.length + 1, title: 'Fallback', ok: false, detail: `${why}; Track 2 read from the magstripe, entry mode 80` }] } });
+      this.log('WARN', `CHIP READ FAILED (${why.toUpperCase()}) - FALLBACK TO MAGSTRIPE`);
+      this.setPhase('PIN');
+      return;
+    }
+    if (this.state.card) {
+      try {
+        const k = new EmvCardKernel(this.state.card.pan, this.state.card.name, this.state.card.expiry);
+        await k.loadProfile(this.state.hostMode === 'HTTP' ? this.state.hostUrl : null);
+        const init = k.initiateAndReadRecords();
+        this.emvKernel = k;
+        this.patch({
+          card: init.track2Ascii ? { ...this.state.card, track2: init.track2Ascii } : this.state.card,
+          emv: k.snapshot()
+        });
+        this.log('INFO', `EMV CHIP READ OK: AID=${init.aid} (${init.appLabel}) ATC=${init.atcHex} PTC=${init.ptc} TAG 57 TRACK2 CAPTURED`);
+      } catch (e) {
+        this.log('WARN', `EMV CHIP FALLBACK: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    } else {
+      this.log('INFO', 'CARD READ OK - TRACK 2 DATA CAPTURED');
+    }
+    this.setPhase('PIN');
+  }
+
+  private capture(reason: string) {
+    const pan = this.state.card?.pan;
+    this.clearAllTimers();
+    this.log('ERR', `CARD RETAINED - ${reason}`);
+    this.addCash({
+      event: 'CONFIG',
+      card: pan ? maskPan(pan) : '-',
+      amount: 0,
+      notes: [0, 0, 0, 0],
+      status: 'RETAINED',
+      detail: reason
+    });
+    sound.error();
+    this.patch({
+      cardSlot: 'EMPTY',
+      card: null,
+      banner: reason,
+      retained: pan && !this.state.retained.includes(pan) ? [...this.state.retained, pan] : this.state.retained
+    });
+    this.setPhase('CAPTURED');
+    this.setTimer('capture', 5000, () => this.toIdle());
+  }
+
+  private ejectCard(after: 'CASH' | 'RECEIPT' | 'END') {
+    this.ctx.afterCard = after;
+    if (this.state.cardSlot !== 'INSIDE') {
+      this.afterCardTaken();
+      return;
+    }
+    this.clearTimer('idle');
+    this.patch({ cardSlot: 'EJECTED' });
+    this.setPhase('TAKE_CARD');
+    this.log('INFO', 'CARD EJECTED - WAITING FOR CUSTOMER');
+    sound.cardMove();
+    this.setTimer('cardtake', 700, () => sound.attention());
+    this.setTimer('cardwait', CARD_TAKE_MS, () => this.capture('CARD NOT TAKEN'));
+  }
+
+  takeCard() {
+    if (this.state.cardSlot !== 'EJECTED') return;
+    this.clearTimer('cardwait');
+    sound.tear();
+    this.log('INFO', 'CARD TAKEN');
+    this.patch({ cardSlot: 'EMPTY', card: null });
+    this.afterCardTaken();
+  }
+
+  private afterCardTaken() {
+    if (this.ctx.afterCard === 'CASH') this.startDispense();
+    else if (this.ctx.afterCard === 'RECEIPT') this.startReceipt();
+    else this.finish();
+  }
+
+  private exit() {
+    const ds = this.state.deposit.status;
+    if (this.state.phase === 'DEPOSIT' && (ds === 'ACCEPTING' || ds === 'COUNTING' || ds === 'REVIEW') && countOfNotes(this.state.deposit.notes) > 0) {
+      this.returnEscrow(() => this.exit());
+      return;
+    }
+    this.ejectCard(this.ctx.printReceipt ? 'RECEIPT' : 'END');
+  }
+
+  key(k: string) {
+    const s = this.state;
+    const ph = s.phase;
+    if (ph === 'IDLE' || ph === 'CARD_READ' || ph === 'PROCESSING' || s.mode !== 'IN_SERVICE') {
+      if (s.mode === 'IN_SERVICE' && ph === 'IDLE') sound.key();
+      return;
+    }
+    sound.key();
+    const digit = /^\d$/.test(k);
+
+    if (ph === 'PIN') {
+      if (digit && this.ctx.pinBuf.length < 12) this.ctx.pinBuf += k;
+      else if (k === 'CLEAR') this.ctx.pinBuf = '';
+      else if (k === 'CANCEL') {
+        this.log('INFO', 'PIN ENTRY CANCELLED');
+        this.ctx.printReceipt = false;
+        this.ctx.pinBuf = '';
+        this.patch({ pinLen: 0 });
+        this.exit();
+        return;
+      } else if (k === 'ENTER') {
+        if (this.ctx.pinBuf.length < 4) {
+          sound.error();
+          return;
+        }
+        this.submitPin();
+        return;
+      }
+      this.patch({ pinLen: this.ctx.pinBuf.length, banner: '' });
+      this.armIdle();
+      return;
+    }
+
+    if (ph === 'DEPOSIT') {
+      if (k === 'CANCEL') this.depositCancel();
+      else if (k === 'ENTER') this.depositConfirm();
+      this.armIdle();
+      return;
+    }
+
+    if (ph === 'AMOUNT') {
+      if (digit && s.amount.length < 6) this.patch({ amount: (s.amount + k).replace(/^0+/, '') });
+      else if (k === 'CLEAR') this.patch({ amount: '' });
+      else if (k === 'CANCEL') {
+        this.patch({ amount: '' });
+        this.setPhase('MENU');
+        return;
+      } else if (k === 'ENTER') {
+        this.confirmAmount();
+        return;
+      }
+      this.armIdle();
+      return;
+    }
+
+    if (ph === 'OLDPIN') {
+      if (digit && this.ctx.pinBuf.length < 12) this.ctx.pinBuf += k;
+      else if (k === 'CLEAR') this.ctx.pinBuf = '';
+      else if (k === 'CANCEL') {
+        this.ctx.pinBuf = '';
+        this.patch({ newPinLen: 0, banner: '' });
+        this.setPhase('MENU');
+        return;
+      } else if (k === 'ENTER') {
+        if (this.ctx.pinBuf.length < 4) {
+          sound.error();
+          return;
+        }
+        this.ctx.pinBlockA = encryptPin(this.ctx.pinBuf, s.card!.pan, s.keys.TPK.clear);
+        this.ctx.pinBuf = '';
+        this.patch({ newPinLen: 0, banner: '' });
+        this.setPhase('NEWPIN');
+        return;
+      }
+      this.patch({ newPinLen: this.ctx.pinBuf.length, banner: '' });
+      this.armIdle();
+      return;
+    }
+
+    if (ph === 'NEWPIN' || ph === 'NEWPIN2') {
+      const key = ph === 'NEWPIN' ? 'newPin1' : 'newPin2';
+      const cur = this.ctx[key];
+      if (digit && cur.length < 4) this.ctx[key] = cur + k;
+      else if (k === 'CLEAR') this.ctx[key] = '';
+      else if (k === 'CANCEL') {
+        this.ctx.newPin1 = '';
+        this.ctx.newPin2 = '';
+        this.patch({ newPinLen: 0, banner: '' });
+        this.setPhase('MENU');
+        return;
+      } else if (k === 'ENTER') {
+        if (this.ctx[key].length !== 4) {
+          sound.error();
+          return;
+        }
+        if (ph === 'NEWPIN') {
+          this.patch({ newPinLen: 0, banner: '' });
+          this.setPhase('NEWPIN2');
+        } else if (this.ctx.newPin1 !== this.ctx.newPin2) {
+          this.ctx.newPin1 = '';
+          this.ctx.newPin2 = '';
+          sound.error();
+          this.patch({ newPinLen: 0, banner: 'PINS DO NOT MATCH - START AGAIN' });
+          this.setPhase('NEWPIN');
+        } else {
+          void this.transact('PIN', { bufB: encryptPin(this.ctx.newPin1, this.state.card!.pan, this.state.keys.TPK.clear) });
+        }
+        return;
+      }
+      this.patch({ newPinLen: this.ctx[key].length, banner: '' });
+      this.armIdle();
+      return;
+    }
+
+    if (k === 'CANCEL' && (ph === 'MENU' || ph === 'INFO' || ph === 'RESULT')) {
+      this.ctx.printReceipt = false;
+      this.exit();
+    }
+  }
+
+  private submitPin() {
+    const s = this.state;
+    if (!s.card) return;
+    if (!s.keys.TPK.valid) {
+      this.showResult(false, 'ENCRYPTOR NOT READY', ['PIN KEY NOT LOADED', 'PLEASE SEE SUPERVISOR'], false);
+      return;
+    }
+    this.ctx.pinBlockA = encryptPin(this.ctx.pinBuf, s.card.pan, s.keys.TPK.clear);
+    this.log('INFO', `PIN ENTERED (${this.ctx.pinBuf.length} DIGITS) - PIN BLOCK BUILT UNDER TPK (KCV ${s.keys.TPK.kcv})`);
+    this.ctx.pinBuf = '';
+    this.patch({ pinLen: 0 });
+    void this.transact('PV');
+  }
+
+  private confirmAmount() {
+    const amt = parseInt(this.state.amount || '0', 10);
+    if (!amt) {
+      sound.error();
+      return;
+    }
+    const usable = this.state.cassettes.filter((c) => c.count > 0 && !c.disabled).map((c) => c.denom);
+    const minDenom = usable.length ? Math.min(...usable) : 100;
+    if (amt % minDenom !== 0) {
+      sound.error();
+      this.patch({ banner: `AMOUNT MUST BE A MULTIPLE OF ${minDenom}`, amount: '' });
+      return;
+    }
+    void this.transact('WD', { amount: amt });
+  }
+
+  fdk(k: FdkId) {
+    const s = this.state;
+    if (s.mode !== 'IN_SERVICE') return;
+    const ph = s.phase;
+    const enabled = Boolean(fdkLabels(s)[k]);
+    if (!enabled) {
+      sound.error();
+      return;
+    }
+    sound.fdk();
+    this.armIdle();
+
+    if (ph === 'PIN' && k === 'D') {
+      this.ctx.printReceipt = false;
+      this.ctx.pinBuf = '';
+      this.patch({ pinLen: 0 });
+      this.exit();
+    } else if (ph === 'MENU') {
+      const fast: Partial<Record<FdkId, number>> = { G: 1000, H: 2000, I: 5000 };
+      if (k === 'F') {
+        this.startDeposit();
+        return;
+      }
+      if (fast[k]) void this.transact('WD', { amount: fast[k], fast: true });
+      else if (k === 'A') {
+        this.patch({ amount: '', banner: '' });
+        this.setPhase('AMOUNT');
+      } else if (k === 'B') void this.transact('BAL');
+      else if (k === 'C') {
+        this.ctx.newPin1 = '';
+        this.ctx.newPin2 = '';
+        this.patch({ newPinLen: 0, banner: '' });
+        this.setPhase('NEWPIN');
+      } else if (k === 'D') void this.transact('MINI');
+    } else if (ph === 'AMOUNT') {
+      if (k === 'I') {
+        this.patch({ amount: '', banner: '' });
+        this.setPhase('MENU');
+      } else if (k === 'D') this.confirmAmount();
+    } else if (ph === 'DEPOSIT') {
+      if (k === 'I') this.depositCancel();
+      else if (k === 'B') this.depositAddMore();
+      else if (k === 'D') this.depositConfirm();
+    }
+
+    if (ph === 'NEWPIN' || ph === 'NEWPIN2') {
+      if (k === 'D') {
+        this.ctx.newPin1 = '';
+        this.ctx.newPin2 = '';
+        this.patch({ newPinLen: 0, banner: '' });
+        this.setPhase('MENU');
+      }
+    } else if (ph === 'INFO') {
+      if (k === 'A') {
+        this.ctx.printReceipt = true;
+        this.exit();
+      } else if (k === 'B') {
+        this.patch({ info: null });
+        this.setPhase('MENU');
+      } else if (k === 'D') {
+        this.ctx.printReceipt = false;
+        this.exit();
+      }
+    } else if (ph === 'RESULT') {
+      if (k === 'B') {
+        this.patch({ result: null });
+        this.setPhase('MENU');
+      } else if (k === 'D') {
+        this.ctx.printReceipt = false;
+        this.exit();
+      }
+    }
+  }
+
+  private showResult(ok: boolean, title: string, lines: string[], canContinue: boolean) {
+    this.patch({ result: { ok, title, lines, canContinue } });
+    this.setPhase('RESULT');
+  }
+
+  private supplyInfo(): string {
+    return buildSupplyInfo(this.state.cassettes, this.state.rejectBin, this.state.depositBin);
+  }
+
+  private async transact(kind: TxKind, o: { amount?: number; bufB?: string; fast?: boolean; depNotes?: Record<number, number> } = {}) {
+    const s = this.state;
+    if (!s.card) return;
+    const sess = this.ctx.session;
+    this.ctx.lastKind = kind;
+    this.ctx.lastTitle = { PV: 'PIN CHECK', WD: 'CASH WITHDRAWAL', DEP: 'CASH DEPOSIT', BAL: 'BALANCE INQUIRY', PIN: 'PIN CHANGE', MINI: 'MINI STATEMENT' }[kind];
+    this.ctx.amount = o.amount ?? 0;
+    this.patch({ amount: '' });
+    this.setPhase('PROCESSING');
+    const op = { PV: 'PV', WD: o.fast ? 'BA' : 'AA', DEP: 'DP', BAL: 'CA', PIN: 'DA', MINI: 'EA' }[kind];
+    const tranCodeLabel = { PV: '90', WD: '10', DEP: '20', BAL: '31', PIN: '91', MINI: '71' }[kind];
+    this.ctx.coord = (this.ctx.coord + 1) % 26;
+    // [atm_chip] EMV CCD: first GENERATE AC (ARQC) - travels in NDC field ICC=
+    let emvApduLog: unknown[] = [];
+    let icc: string | undefined;
+    if (kind !== 'PV' && this.ctx.entryMode !== '02') {
+      if (this.ctx.emvActive && this.ctx.emv) {
+        const g = this.ctx.emv.firstGenerateAc(Math.round((o.amount ?? 0) * 100), EMV_TXN_TYPE[kind]);
+        this.updateWalletChipState();
+        this.patch({ chip: { ...this.ctx.emv.snap } });
+        if (!g) {
+          this.log('ERR', 'CHIP DID NOT AGREE TO GO ONLINE - TRANSACTION CANCELLED');
+          this.failTx(kind, 'CARD DECLINED TRANSACTION', ['THE CHIP REFUSED THE TRANSACTION', 'PLEASE CONTACT YOUR BANK'], true);
+          return;
+        }
+        icc = g.iccField;
+        this.log('INFO', `CHIP: FIRST GENERATE AC -> ARQC ${this.ctx.emv.snap.arqc} (ATC ${this.ctx.emv.chip.state.atc}), DE55 DATA SENT TO HOST`);
+        // [atm_chip_sync] format CCD APDU log for Host EMV 4.4 Trace Inspector
+        const ccdApdus = this.ctx.emv.snap.apdu || [];
+        const paired: { step: string; cmd: string; resp: string; sw: string; note: string }[] = [];
+        for (let ai = 0; ai < ccdApdus.length; ai++) {
+          const a = ccdApdus[ai];
+          if (a.dir === 'C') {
+            const r = ccdApdus[ai + 1]?.dir === 'R' ? ccdApdus[ai + 1] : null;
+            paired.push({ step: a.label, cmd: a.hex, resp: r ? r.hex : '', sw: r?.sw || '9000', note: r?.label || '' });
+          }
+        }
+        if (paired.length) emvApduLog = paired;
+      } else {
+        icc = 'ICC=;EM=80';
+      }
+    }
+    let emvDe55Hex = '';
+    if (this.emvKernel && !this.ctx.emvActive && this.ctx.entryMode === '02') {
+      const txType9C = { PV: '30', WD: '01', DEP: '21', BAL: '31', PIN: '91', MINI: '31' }[kind];
+      const gen1 = this.emvKernel.runFirstGenerateAc({
+        amountMajor: o.amount ?? 0,
+        txTypeHex: txType9C,
+        onlinePinEntered: Boolean(this.ctx.pinBlockA),
+        atmId: s.atmId
+      });
+      emvDe55Hex = gen1.de55Hex;
+      emvApduLog = gen1.apduLog;
+      this.patch({ emv: this.emvKernel.snapshot() });
+      this.log('TX', `EMV 1ST GEN AC: ARQC=${gen1.arqcHex} ATC=${gen1.atcHex} TVR=${gen1.tvrHex} SK_KCV=${gen1.skKcv}`);
+    }
+    const req = buildRequest11({
+      luno: s.luno,
+      coord: String.fromCharCode(65 + this.ctx.coord),
+      // Track 2 goes encrypted under the TEK when the host issued one
+      track2: s.tek ? `TEK1:${tdesCbcEncryptText(s.tek.clear, s.card.track2)}` : s.card.track2,
+      opcode: op,
+      amountMinor: (o.amount ?? 0) * 100,
+      pinBuf: this.ctx.pinBlockA,
+      bufB: o.bufB ?? '',
+      // buffer C carries the cassette status, counted deposit notes, and EMV DE 55 TLV
+      bufC: `${kind === 'DEP' && o.depNotes ? `DEP=${encodeDepositNotes(o.depNotes)};` : ''}${emvDe55Hex ? `EMV=${emvDe55Hex};` : ''}${this.supplyInfo()}`,
+      tak: this.tak(),
+      icc
+    });
+    this.addTrace('ATM→HOST', req);
+    this.log('TX', `TX REQUEST [${op} -> ISO TranCode ${tranCodeLabel}]${o.amount ? ' ' + bdt(o.amount) : ''}`);
+    this.patch({ txCount: this.state.txCount + 1 });
+
+    const rawReply = await this.adapter().send(req, { atmId: s.atmId, luno: s.luno, emvDe55: emvDe55Hex, emvApduLog });
+    if (sess !== this.ctx.session) return;
+
+    if (!rawReply) {
+      this.patch({ hostOnline: false });
+      this.log('ERR', `HOST TIMEOUT (${s.hostMode === 'HTTP' ? s.hostUrl : 'LOCAL'}) - NO REPLY`);
+      this.failTx(kind, 'SERVICE UNAVAILABLE', ['HOST NOT RESPONDING', 'CHECK BAOBAB HOST PORT 8000'], false);
+      return;
+    }
+    this.patch({ hostOnline: true });
+    this.addTrace('HOST→ATM', rawReply);
+    if (!macOk(rawReply, this.tak())) {
+      this.log('ERR', 'HOST REPLY MAC ERROR - TAK KEYS OUT OF SYNC');
+      this.failTx(kind, 'SECURITY ERROR', ['MAC VERIFICATION FAILED', 'CLICK SYNC ATM PROFILE IN SUPERVISOR'], false);
+      return;
+    }
+    const r = parseReply4(rawReply);
+    if (!r) {
+      this.log('ERR', 'HOST REPLY COULD NOT BE PARSED');
+      this.failTx(kind, 'SYSTEM ERROR', ['INVALID HOST REPLY'], false);
+      return;
+    }
+    this.ctx.serial = r.serial;
+    const rc = r.update.RC ?? '99';
+    const msg = r.update.MSG ?? 'DECLINED';
+    this.log('TX', `HOST REPLY [TranCode ${tranCodeLabel}] RC=${rc} ${msg}`);
+    if (this.emvKernel) {
+      const hostEmv = this.adapter().lastEmvReply as { tag_91_value?: string; arqc_verified?: boolean } | null | undefined;
+      const gen2 = this.emvKernel.completeOnlineAndSecondGenAc(rc, hostEmv?.tag_91_value ?? null, hostEmv?.arqc_verified);
+      const snap = this.emvKernel.snapshot();
+      this.patch({ emv: snap, emvHistory: [snap, ...this.state.emvHistory].slice(0, 25) });
+      this.log(
+        'TX',
+        `EMV COMPLETION: HOST_ARQC=${hostEmv?.arqc_verified ? 'OK' : 'N/A'} EXT_AUTH=${gen2.issuerAuthOk ? '9000' : 'SKIP'} 2ND_AC=${gen2.finalCryptogramType}(${gen2.finalCryptogramHex})`
+      );
+      void this.emvKernel.syncChipStateToHost(s.hostMode === 'HTTP' ? s.hostUrl : null);
+    }
+
+    if (r.cardFlag === '1') {
+      this.capture(msg);
+      return;
+    }
+
+    // [atm_chip] second GENERATE AC: the chip checks the host's ARPC (issuer authentication) and answers TC or AAC
+    let chipRes: { result: 'TC' | 'AAC'; issuerAuth: string } | null = null;
+    if (kind !== 'PV' && this.ctx.emvActive && this.ctx.emv) {
+      chipRes = this.ctx.emv.secondGenerateAc(rc === '00', r.update.ICC);
+      this.updateWalletChipState();
+      this.patch({ chip: { ...this.ctx.emv.snap } });
+      this.log('INFO', `CHIP: ISSUER AUTHENTICATION ${chipRes.issuerAuth}; SECOND GENERATE AC -> ${chipRes.result}`);
+    }
+
+    if (kind === 'PV') {
+      if (rc === '00') this.setPhase('MENU');
+      else if (rc === '55') {
+        sound.error();
+        this.patch({ banner: msg });
+        this.setPhase('PIN');
+      } else this.showResult(false, 'TRANSACTION DECLINED', [msg], false);
+      return;
+    }
+
+    if (rc !== '00') {
+      this.failTx(kind, 'TRANSACTION DECLINED', [msg], true);
+      return;
+    }
+    if (chipRes && chipRes.result !== 'TC') {   // [atm_chip] host approved but the chip said AAC: cancel and reverse
+      this.log('ERR', `CHIP RETURNED AAC AFTER HOST APPROVAL (ISSUER AUTHENTICATION ${chipRes.issuerAuth}) - NOTHING DISPENSED, REVERSAL SENT`);
+      this.sendStatus22('9', `E03;REV=${this.ctx.serial}`);
+      this.addCash({ event: 'REVERSAL', card: this.state.card ? maskPan(this.state.card.pan) : '-', amount: this.ctx.amount, notes: [0, 0, 0, 0], status: 'FAILED', detail: `CHIP AAC; HOST REVERSAL REF ${this.ctx.serial}` });
+      this.failTx(kind, 'TRANSACTION CANCELLED', ['THE CARD CHIP DECLINED THE TRANSACTION', 'YOUR ACCOUNT WILL NOT BE DEBITED'], true);
+      return;
+    }
+
+    this.ctx.receiptLines = r.receipt;
+    if (kind === 'WD') {
+      this.ctx.pending = r;
+      this.ctx.printReceipt = true;
+      this.log('TX', `WITHDRAWAL (CODE 10) APPROVED ${bdt(this.ctx.amount)}`);
+      this.ejectCard('CASH');
+    } else if (kind === 'DEP') {
+      this.ctx.printReceipt = true;
+      this.completeDeposit(r);
+    } else if (kind === 'BAL') {
+      this.patch({ info: { title: 'BALANCE INQUIRY (CODE 31)', lines: ['AVAILABLE BALANCE', bdt(parseInt(r.update.BAL ?? '0', 10))] } });
+      this.setPhase('INFO');
+    } else if (kind === 'MINI') {
+      this.patch({ info: { title: 'MINI STATEMENT (CODE 71)', lines: r.receipt.slice(1) } });
+      this.setPhase('INFO');
+    } else if (kind === 'PIN') {
+      this.ctx.pinBlockA = encryptPin(this.ctx.newPin1, this.state.card!.pan, this.state.keys.TPK.clear);
+      this.ctx.newPin1 = '';
+      this.ctx.newPin2 = '';
+      this.patch({ newPinLen: 0 });
+      this.showResult(true, 'PIN CHANGED (CODE 91)', ['YOUR NEW PIN IS ACTIVE'], true);
+    }
+  }
+
+  private startDispense() {
+    const r = this.ctx.pending;
+    if (!r) {
+      this.finish();
+      return;
+    }
+    const s = this.state;
+    const want = r.notes;
+    const cs = s.cassettes.map((c) => ({ ...c }));
+    let fail = '';
+    if (s.faults.CASH_JAM) fail = 'CASH HANDLER JAM - PICK FAILURE';
+    else
+      want.forEach((n, i) => {
+        if (n > 0 && !cs[i]) fail = `HOST ASKED FOR CASSETTE ${i + 1} WHICH DOES NOT EXIST`;
+        else if (n > 0 && cs[i].disabled) fail = `CASSETTE ${i + 1} IS OUT OF SERVICE`;
+        else if (n > 0 && n > cs[i].count) fail = `CASSETTE ${i + 1} HAS INSUFFICIENT NOTES (${cs[i].count}/${n})`;
+      });
+    if (fail) {
+      this.dispenseFailure(fail, want);
+      return;
+    }
+    // merge notes of the same denomination for the customer view / receipt
+    const merged: Record<number, number> = {};
+    want.forEach((n, i) => {
+      if (n > 0) merged[cs[i].denom] = (merged[cs[i].denom] ?? 0) + n;
+    });
+    const notes = Object.entries(merged)
+      .map(([d, c]) => ({ denom: +d, count: c }))
+      .sort((a, b) => b.denom - a.denom);
+    want.forEach((n, i) => {
+      if (!cs[i]) return;
+      cs[i].count -= n;
+      cs[i].dispensed += n;
+    });
+    const total = want.reduce((a, b) => a + b, 0);
+    this.ctx.dispensed = notes;
+    this.patch({
+      cassettes: cs,
+      dispenser: {
+        status: 'COUNTING',
+        notes,
+        id: s.dispenser.id + 1,
+        kind: 'DISPENSE',
+        picked: [...want],
+        startedAt: Date.now(),
+        durationMs: 1800 + total * 40
+      }
+    });
+    this.setPhase('TAKE_CASH');
+    this.log('INFO', `DISPENSING ${notes.map((n) => `${n.count}x${n.denom}`).join(' + ')} = ${bdt(this.ctx.amount)}`);
+    this.addCash({
+      event: 'DISPENSE',
+      card: this.lastMasked() || '-',
+      amount: this.ctx.amount,
+      notes: want,
+      status: 'OK',
+      detail: `${total} NOTES PICKED, REF ${this.ctx.serial}`
+    });
+    this.checkSupplies();
+    this.reportSupplies('DISPENSE');
+    sound.motor(total);
+    this.setTimer('present', 1800 + total * 40, () => {
+      this.patch({ dispenser: { ...this.state.dispenser, status: 'PRESENTED' } });
+      sound.shutter();
+      this.setTimer('attn', 600, () => sound.attention());
+      this.log('INFO', 'NOTES PRESENTED - SHUTTER OPEN');
+      this.setTimer('cashwait', CASH_TAKE_MS, () => this.retractCash());
+    });
+  }
+
+  private dispenseFailure(reason: string, want: [number, number, number, number]) {
+    this.log('ERR', `DISPENSE FAILED - ${reason}`);
+    this.sendUnsolicited('E', '2', '05', '2', reason);
+    this.sendStatus22('9', `E01;REV=${this.ctx.serial}`);
+    this.reportSupplies('DISPENSE FAILED');
+    this.addCash({
+      event: 'REVERSAL',
+      card: this.state.card ? maskPan(this.state.card.pan) : '-',
+      amount: this.ctx.amount,
+      notes: [0, 0, 0, 0],
+      status: 'FAILED',
+      detail: `${reason}; HOST REVERSAL REF ${this.ctx.serial}`
+    });
+    void want;
+    this.ctx.dispensed = [];
+    this.ctx.receiptLines = ['TRANSACTION NOT COMPLETED', `AMOUNT ${bdt(this.ctx.amount)}`, 'NO FUNDS WERE DEBITED', `REF ${this.ctx.serial}`];
+    this.ctx.printReceipt = true;
+    this.showResult(false, 'CASH NOT DISPENSED', ['TRANSACTION REVERSED', 'YOU HAVE NOT BEEN CHARGED'], false);
+    this.setTimer('failend', 5000, () => this.startReceipt());
+  }
+
+  takeCash() {
+    const d = this.state.dispenser;
+    if (d.status !== 'PRESENTED') return;
+    this.clearTimer('cashwait');
+    sound.tear();
+    this.patch({ dispenser: { ...d, status: 'TAKEN' } });
+    if (d.kind === 'RETURN') {
+      this.log('INFO', 'RETURNED NOTES TAKEN BY CUSTOMER');
+      this.setTimer('cashdone', 900, () => {
+        this.patch({ dispenser: { ...this.state.dispenser, status: 'IDLE', notes: [] } });
+        const cb = this.ctx.afterReturn;
+        this.ctx.afterReturn = null;
+        if (cb) cb();
+      });
+      return;
+    }
+    this.log('INFO', 'NOTES TAKEN BY CUSTOMER');
+    this.sendStatus22('B', `SER=${this.ctx.serial}`);
+    this.setTimer('cashdone', 900, () => {
+      this.patch({ dispenser: { ...this.state.dispenser, status: 'IDLE' } });
+      this.startReceipt();
+    });
+  }
+
+  private retractCash() {
+    const d = this.state.dispenser;
+    if (d.status !== 'PRESENTED') return;
+    const total = d.notes.reduce((a, n) => a + n.count, 0);
+    this.patch({ dispenser: { ...d, status: 'RETRACTING' }, rejectBin: this.state.rejectBin + total });
+    sound.shutter();
+    if (d.kind === 'RETURN') {
+      this.log('WARN', `RETURNED NOTES NOT TAKEN - ${total} NOTES TO REJECT BIN`);
+      this.addCash({ event: 'RETRACT', card: '-', amount: 0, notes: [0, 0, 0, 0], status: 'RETRACTED', detail: `${total} RETURNED DEPOSIT NOTES NOT TAKEN -> REJECT BIN` });
+      this.reportSupplies('RETURN RETRACT');
+      this.setTimer('retractdone', 1300, () => {
+        this.patch({ dispenser: { ...this.state.dispenser, status: 'IDLE', notes: [] } });
+        const cb = this.ctx.afterReturn;
+        this.ctx.afterReturn = null;
+        if (cb) cb();
+      });
+      return;
+    }
+    this.log('WARN', `NOTES NOT TAKEN - RETRACTED ${total} NOTES TO REJECT BIN`);
+    this.sendUnsolicited('E', '1', '04', '1', 'Notes retracted after timeout');
+    this.sendStatus22('9', `E02;REV=${this.ctx.serial}`);
+    this.addCash({
+      event: 'RETRACT',
+      card: '-',
+      amount: this.ctx.amount,
+      notes: [0, 0, 0, 0],
+      status: 'RETRACTED',
+      detail: `${total} NOTES TO REJECT BIN; HOST REVERSAL REF ${this.ctx.serial}`
+    });
+    this.ctx.receiptLines = ['CASH NOT TAKEN', `AMOUNT ${bdt(this.ctx.amount)}`, 'NOTES RETRACTED - REVERSED', `REF ${this.ctx.serial}`];
+    this.ctx.dispensed = [];
+    this.reportSupplies('RETRACT');
+    this.setTimer('retractdone', 1300, () => {
+      this.patch({ dispenser: { ...this.state.dispenser, status: 'IDLE' } });
+      this.startReceipt();
+    });
+  }
+
+  private checkSupplies() {
+    this.state.cassettes.forEach((c) => {
+      const status = cassetteStatusCode(c);
+      if (status !== (this.ctx.supplyFlags[c.id] ?? '1')) {
+        this.ctx.supplyFlags[c.id] = status;
+        if (status !== '1') {
+          this.sendUnsolicited('E', status === '4' || status === '5' ? '2' : '1', '00', status, `Cassette ${c.id} ${statusLabel(status)} (${c.count} notes)`);
+        }
+      }
+    });
+  }
+
+  private startReceipt() {
+    const s = this.state;
+    if (!this.ctx.printReceipt || this.ctx.receiptLines.length === 0) {
+      this.finish();
+      return;
+    }
+    if (s.faults.PRINTER_PAPER) {
+      this.log('WARN', 'RECEIPT NOT PRINTED - PRINTER OUT OF PAPER');
+      this.sendUnsolicited('G', '1', '02', '4', 'Receipt printer paper out');
+      this.finish();
+      return;
+    }
+    // the HOST owns the layout; the ATM only fills the placeholders it knows and prints
+    const built = buildReceipt(
+      this.ctx.receiptLines,
+      {
+        bankName: s.bankName,
+        atmId: s.atmId,
+        luno: s.luno,
+        pan: s.card ? maskPan(s.card.pan) : this.lastMasked(),
+        location: s.location,
+        city: s.city,
+        serial: this.ctx.serial,
+        dispensed: this.ctx.dispensed,
+        deposited: this.ctx.deposited
+      },
+      32
+    );
+    const rid = s.receipt.id + 1;
+    const rec: ReceiptRecord = {
+      id: rid,
+      ts: nowStamp(),
+      title: this.ctx.lastTitle,
+      plain: built.plain,
+      rows: built.rows,
+      cols: built.cols,
+      hostFormatted: built.hostFormatted
+    };
+    this.patch({
+      receipt: { status: 'PRINTING', lines: built.plain, rows: built.rows, cols: built.cols, id: rid },
+      receipts: [rec, ...s.receipts].slice(0, 20)
+    });
+    this.setPhase('TAKE_RECEIPT');
+    this.log('INFO', `RECEIPT PRINTING (${built.hostFormatted ? 'HOST FORMAT' : 'ATM DEFAULT FORMAT'}, ${built.plain.length} LINES)`);
+    this.persist();
+    sound.printer(2000);
+    this.setTimer('rprint', 2200, () => {
+      this.patch({ receipt: { ...this.state.receipt, status: 'PRESENTED' } });
+      sound.attention();
+      this.setTimer('rwait', RECEIPT_TAKE_MS, () => {
+        this.patch({ receipt: { ...this.state.receipt, status: 'CUT' } });
+        this.log('WARN', 'RECEIPT NOT TAKEN - RETAINED');
+        this.setTimer('rcut', 900, () => {
+          this.patch({ receipt: { ...this.state.receipt, status: 'NONE' } });
+          this.finish();
+        });
+      });
+    });
+  }
+
+  private lastMasked(): string {
+    const last = [...this.state.journal].reverse().find((j) => j.text.startsWith('CARD INSERTED '));
+    return last ? last.text.replace('CARD INSERTED ', '').split(' ')[0] : '';
+  }
+
+  takeReceipt() {
+    if (this.state.receipt.status !== 'PRESENTED') return;
+    this.clearTimer('rwait');
+    sound.tear();
+    this.patch({ receipt: { ...this.state.receipt, status: 'TAKEN' } });
+    this.log('INFO', 'RECEIPT TAKEN');
+    this.setTimer('rtaken', 800, () => {
+      this.patch({ receipt: { ...this.state.receipt, status: 'NONE' } });
+      this.finish();
+    });
+  }
+
+  setMode(mode: Mode) {
+    const s = this.state;
+    if (s.phase !== 'IDLE' && s.cardSlot !== 'EMPTY') {
+      this.toIdle();
+    }
+    if (mode === 'IN_SERVICE' && !(s.keys.TPK.valid && s.keys.TAK.valid)) {
+      this.log('ERR', 'CANNOT GO IN SERVICE - WORKING KEYS (TPK/TAK) NOT LOADED');
+      sound.error();
+      return false;
+    }
+    this.patch({ mode });
+    this.log('INFO', `MODE CHANGE -> ${mode}`);
+    this.sendUnsolicited('P', mode === 'IN_SERVICE' ? '0' : '1', '01', '1', `Terminal mode ${mode}`);
+    this.persist();
+    return true;
+  }
+
+  hostCommand(code: '1' | '2' | '3' | '4') {
+    const raw = buildTermCmd1(this.state.luno, code, this.tak());
+    this.addTrace('HOST→ATM', raw);
+    if (code === '1') this.setMode('IN_SERVICE');
+    else if (code === '2') this.setMode('OUT_OF_SERVICE');
+    else if (code === '4') {
+      this.reportSupplies('HOST REQUEST');
+    } else {
+      this.sendStatus22('F', `1CFG=APTRA-NDC-SIM;ATM=${this.state.atmId};LUNO=${this.state.luno}`);
+      this.log('INFO', 'CONFIGURATION INFO SENT TO HOST');
+    }
+  }
+
+  toggleFault(id: FaultId) {
+    const on = !this.state.faults[id];
+    this.patch({ faults: { ...this.state.faults, [id]: on } });
+    this.host.offline = this.state.faults.HOST_DOWN;
+    this.log(on ? 'WARN' : 'INFO', `FAULT ${id} ${on ? 'INJECTED' : 'CLEARED'}`);
+    if (!on) return;
+    if (id === 'CASH_JAM') this.sendUnsolicited('E', '2', '05', '2', 'Cash handler fault');
+    if (id === 'PRINTER_PAPER') this.sendUnsolicited('G', '1', '02', '4', 'Printer paper out');
+    if (id === 'CARD_READER') this.sendUnsolicited('D', '2', '03', '1', 'Card reader fault');
+    if (id === 'DEPOSIT_JAM') this.sendUnsolicited('H', '2', '07', '2', 'Deposit module fault');
+  }
+
+  replenish(id: number, denom: number, count: number, low: number, capacity?: number) {
+    const cs = this.state.cassettes.map((c) =>
+      c.id === id
+        ? { ...c, denom, count, initial: count, dispensed: 0, deposited: 0, low, capacity: capacity ?? c.capacity ?? DEFAULT_CAPACITY, disabled: false }
+        : c
+    );
+    this.patch({ cassettes: cs });
+    this.ctx.supplyFlags[id] = '1';
+    this.log('INFO', `CASSETTE ${id} REPLENISHED: ${count} x ${denom}`);
+    this.addCash({ event: 'REPLENISH', card: 'SUPERVISOR', amount: denom * count, notes: [0, 0, 0, 0], status: 'OK', detail: `CASSETTE ${id}: ${count} x ${denom}, LOW=${low}` });
+    this.checkSupplies();
+    this.reportSupplies('REPLENISH');
+  }
+
+  /** Takes a cassette out of / back into service. The host then plans withdrawals and deposits around it. */
+  setCassetteDisabled(id: number, disabled: boolean) {
+    const cs = this.state.cassettes.map((c) => (c.id === id ? { ...c, disabled } : c));
+    this.patch({ cassettes: cs });
+    this.log(disabled ? 'WARN' : 'INFO', `CASSETTE ${id} ${disabled ? 'TAKEN OUT OF SERVICE' : 'PUT BACK IN SERVICE'}`);
+    this.addCash({ event: 'CONFIG', card: 'SUPERVISOR', amount: 0, notes: [0, 0, 0, 0], status: disabled ? 'DISABLED' : 'OK', detail: `CASSETTE ${id} ${disabled ? 'DISABLED' : 'ENABLED'}` });
+    this.checkSupplies();
+    this.reportSupplies(`CASSETTE ${id} ${disabled ? 'DISABLED' : 'ENABLED'}`);
+  }
+
+  clearDepositBin() {
+    const n = countOfNotes(this.state.depositBin);
+    this.patch({ depositBin: {} });
+    this.log('INFO', `DEPOSIT BIN EMPTIED (${n} NOTES)`);
+    this.addCash({ event: 'CLEAR', card: 'SUPERVISOR', amount: totalOfNotes(this.state.depositBin), notes: [0, 0, 0, 0], status: 'OK', detail: `${n} NOTES REMOVED FROM DEPOSIT BIN` });
+    this.reportSupplies('DEPOSIT BIN EMPTIED');
+  }
+
+  /** Cassette status message (solicited status 22, descriptor F) - the host keeps its cassette table in line with this. */
+  reportSupplies(reason: string) {
+    const counters = this.state.cassettes.map((c) => `${c.id}:${String(c.count).padStart(4, '0')}`).join(',');
+    this.sendStatus22('F', `2${counters};${this.supplyInfo()}`);
+    this.log('INFO', `SUPPLY COUNTERS SENT TO HOST (${reason})`);
+  }
+
+  // =========================================================================
+  // CASH DEPOSIT (CRM): customer inserts notes, ATM counts them, host credits, notes are stacked
+  // =========================================================================
+  private notesList(n: Record<number, number>) {
+    return Object.entries(n)
+      .filter(([, c]) => c > 0)
+      .map(([d, c]) => ({ denom: +d, count: c }))
+      .sort((a, b) => b.denom - a.denom);
+  }
+
+  private resetDeposit() {
+    this.ctx.depNotes = {};
+    this.ctx.deposited = [];
+    this.patch({ deposit: { status: 'IDLE', notes: {}, rejected: 0, id: this.state.deposit.id, startedAt: 0 } });
+  }
+
+  startDeposit() {
+    const s = this.state;
+    if (s.phase !== 'MENU') return;
+    if (this.state.cassettes.every((c) => c.disabled)) {
+      this.showResult(false, 'DEPOSIT NOT AVAILABLE', ['DEPOSIT UNIT IS OUT OF SERVICE'], true);
+      return;
+    }
+    this.ctx.depNotes = {};
+    this.patch({ banner: '', amount: '', deposit: { status: 'ACCEPTING', notes: {}, rejected: 0, id: s.deposit.id + 1, startedAt: Date.now() } });
+    this.log('INFO', 'CASH DEPOSIT STARTED - DEPOSIT SHUTTER OPEN');
+    sound.shutter();
+    this.setPhase('DEPOSIT');
+  }
+
+  /** Customer puts `count` notes of one denomination into the deposit slot; the ATM counts them. */
+  depositInsert(denom: number, count = 1) {
+    const s = this.state;
+    if (s.phase !== 'DEPOSIT' || (s.deposit.status !== 'ACCEPTING' && s.deposit.status !== 'COUNTING')) return;
+    if (!DEPOSIT_DENOMS.includes(denom) || count < 1) return;
+    if (countOfNotes(s.deposit.notes) + count > MAX_DEPOSIT_NOTES) {
+      sound.error();
+      this.patch({ banner: `MAX ${MAX_DEPOSIT_NOTES} NOTES PER DEPOSIT` });
+      return;
+    }
+    const notes = { ...s.deposit.notes, [denom]: (s.deposit.notes[denom] ?? 0) + count };
+    if (s.faults.DEPOSIT_JAM) {
+      this.log('ERR', 'DEPOSIT MODULE NOTE JAM - NOTES RETURNED');
+      this.sendUnsolicited('H', '2', '07', '2', 'Deposit module jam');
+      sound.error();
+      this.returnNotes(this.notesList(notes), () => {
+        this.resetDeposit();
+        this.patch({ banner: 'NOTE JAM - NOTES RETURNED' });
+        this.setPhase('MENU');
+      });
+      return;
+    }
+    this.patch({ banner: '', deposit: { ...s.deposit, notes, status: 'COUNTING' } });
+    sound.count(count);
+    this.log('INFO', `DEPOSIT: ${count} x ${denom} COUNTED (ESCROW ${countOfNotes(notes)} NOTES = ${bdt(totalOfNotes(notes))})`);
+    this.setTimer('depcount', Math.min(1400, 250 + count * 55), () => {
+      if (this.state.deposit.status === 'COUNTING') {
+        this.patch({ deposit: { ...this.state.deposit, status: 'REVIEW' } });
+        sound.attention();
+      }
+    });
+    this.armIdle();
+  }
+
+  /** A damaged / unrecognised note is refused and handed straight back (not counted). */
+  depositInsertDamaged() {
+    const s = this.state;
+    if (s.phase !== 'DEPOSIT' || (s.deposit.status !== 'ACCEPTING' && s.deposit.status !== 'COUNTING')) return;
+    sound.error();
+    this.patch({ banner: 'NOTE REJECTED - DAMAGED OR NOT RECOGNISED', deposit: { ...s.deposit, rejected: s.deposit.rejected + 1 } });
+    this.log('WARN', 'DEPOSIT: 1 NOTE REJECTED (UNRECOGNISED / DAMAGED) - RETURNED TO CUSTOMER');
+    this.armIdle();
+  }
+
+  /** [atm_deposit_flow_fix] Return from REVIEW back to the cash-in slot to add more notes. */
+  depositAddMore() {
+    const s = this.state;
+    if (s.phase !== 'DEPOSIT' || s.deposit.status !== 'REVIEW') return;
+    this.patch({ banner: '', deposit: { ...s.deposit, status: 'ACCEPTING' } });
+    this.log('INFO', 'CASH DEPOSIT: ADD MORE NOTES - SHUTTER OPEN');
+    sound.shutter();
+    this.armIdle();
+  }
+
+  depositCancel() {
+    const s = this.state;
+    if (s.phase !== 'DEPOSIT' || (s.deposit.status !== 'ACCEPTING' && s.deposit.status !== 'COUNTING' && s.deposit.status !== 'REVIEW')) return;
+    this.log('INFO', 'CASH DEPOSIT CANCELLED BY CUSTOMER');
+    this.returnEscrow(() => {
+      this.resetDeposit();
+      this.patch({ banner: '' });
+      this.setPhase('MENU');
+    });
+  }
+
+  depositConfirm() {
+    const s = this.state;
+    if (s.phase !== 'DEPOSIT' || (s.deposit.status !== 'ACCEPTING' && s.deposit.status !== 'COUNTING' && s.deposit.status !== 'REVIEW')) return;
+    const total = totalOfNotes(s.deposit.notes);
+    if (!total) {
+      sound.error();
+      this.patch({ banner: 'INSERT NOTES FIRST' });
+      return;
+    }
+    this.clearTimer('depcount');
+    const notes = { ...s.deposit.notes };
+    this.ctx.depNotes = notes;
+    this.ctx.deposited = this.notesList(notes);
+    this.log('TX', `DEPOSIT COUNTED: ${this.ctx.deposited.map((n) => `${n.count}x${n.denom}`).join(' + ')} = ${bdt(total)}`);
+    this.patch({ deposit: { ...s.deposit, status: 'ACCEPTING' } });
+    void this.transact('DEP', { amount: total, depNotes: notes });
+  }
+
+  private returnEscrow(after: () => void) {
+    this.returnNotes(this.notesList(this.state.deposit.notes), after);
+  }
+
+  /** Presents notes back to the customer in the cash tray (declined / cancelled / jammed deposit). */
+  private returnNotes(list: { denom: number; count: number }[], after: () => void) {
+    const total = list.reduce((a, n) => a + n.count, 0);
+    if (!total) {
+      after();
+      return;
+    }
+    this.clearTimer('depcount');
+    this.ctx.afterReturn = after;
+    const dur = 1200 + total * 30;
+    this.patch({
+      deposit: { ...this.state.deposit, status: 'RETURNING' },
+      dispenser: { status: 'COUNTING', notes: list, id: this.state.dispenser.id + 1, kind: 'RETURN', picked: [0, 0, 0, 0], startedAt: Date.now(), durationMs: dur }
+    });
+    this.setPhase('TAKE_CASH');
+    this.log('INFO', `RETURNING ${total} NOTES TO CUSTOMER (${list.map((n) => `${n.count}x${n.denom}`).join(' + ')})`);
+    sound.motor(total);
+    this.setTimer('present', dur, () => {
+      this.patch({ dispenser: { ...this.state.dispenser, status: 'PRESENTED' } });
+      sound.shutter();
+      this.setTimer('attn', 600, () => sound.attention());
+      this.setTimer('cashwait', CASH_TAKE_MS, () => this.retractCash());
+    });
+  }
+
+  /** Host approved the deposit: stack the counted notes into the cassettes the host named (or plan locally). */
+  private completeDeposit(r: Reply4) {
+    const s = this.state;
+    const counted = this.ctx.depNotes;
+    const total = totalOfNotes(counted);
+    const totalNotes = countOfNotes(counted);
+    const cs = s.cassettes.map((c) => ({ ...c }));
+    const supply = cs.map((c) => ({ id: c.id, denom: c.denom, count: c.count, status: cassetteStatusCode(c), capacity: c.capacity }));
+
+    let stack = parseStacking(r.update.STK, cs.length);
+    let source = 'HOST';
+    if (stack) {
+      const byDenom: Record<number, number> = {};
+      stack.forEach((n, i) => {
+        if (n > 0) byDenom[cs[i].denom] = (byDenom[cs[i].denom] ?? 0) + n;
+      });
+      const bad =
+        Object.entries(byDenom).some(([d, n]) => n > (counted[+d] ?? 0)) ||
+        stack.some((n, i) => n > 0 && (cs[i].disabled || cs[i].count + n > (cs[i].capacity ?? DEFAULT_CAPACITY)));
+      if (bad) {
+        this.log('WARN', 'HOST STACKING INSTRUCTION DOES NOT FIT THE CASSETTES - ATM ALLOCATES THE NOTES ITSELF');
+        stack = null;
+      }
+    }
+    let bin: Record<number, number> = {};
+    if (!stack) {
+      const plan = planDeposit(counted, supply);
+      stack = plan.stack;
+      bin = plan.bin;
+      source = 'ATM';
+    } else {
+      const st = stack;
+      Object.entries(counted).forEach(([d, n]) => {
+        const used = st.reduce((a, x, i) => a + (cs[i].denom === +d ? x : 0), 0);
+        if (n - used > 0) bin[+d] = n - used;
+      });
+    }
+    stack.forEach((n, i) => {
+      cs[i].count += n;
+      cs[i].deposited = (cs[i].deposited ?? 0) + n;
+    });
+    const depositBin = { ...s.depositBin };
+    Object.entries(bin).forEach(([d, n]) => (depositBin[+d] = (depositBin[+d] ?? 0) + n));
+    const binTxt = Object.entries(bin).map(([d, n]) => `${n}x${d}`).join('+');
+    const stackTxt = stack.map((n, i) => (n > 0 ? `C${cs[i].id}:+${n}` : '')).filter(Boolean).join(' ');
+
+    this.patch({ cassettes: cs, depositBin, deposit: { ...s.deposit, status: 'STACKING' } });
+    this.setPhase('DEPOSIT');
+    sound.motor(totalNotes);
+    this.log('TX', `DEPOSIT STACKED (${source} INSTRUCTION): ${stackTxt || 'NONE'}${binTxt ? ` | DEPOSIT BIN ${binTxt}` : ''}`);
+    this.addCash({
+      event: 'DEPOSIT',
+      card: s.card ? maskPan(s.card.pan) : '-',
+      amount: total,
+      notes: [stack[0] ?? 0, stack[1] ?? 0, stack[2] ?? 0, stack[3] ?? 0],
+      status: 'OK',
+      detail: `CRM DEPOSIT ${totalNotes} NOTES (${source} STACKING${binTxt ? `, BIN ${binTxt}` : ''}), REF ${this.ctx.serial}`,
+      denoms: { ...counted }
+    });
+    this.checkSupplies();
+    this.reportSupplies('DEPOSIT');
+    const bal = parseInt(r.update.BAL ?? '0', 10);
+    this.setTimer('depstack', 1000 + totalNotes * 25, () => { // [atm_deposit_receipt_auto]
+      this.patch({ deposit: { status: 'IDLE', notes: {}, rejected: 0, id: this.state.deposit.id, startedAt: 0 } });
+      if (this.ctx.receiptLines.length === 0) {
+        this.ctx.receiptLines = [
+          'CASH DEPOSIT',
+          `AMOUNT   ${bdt(total)}`,
+          `NEW BAL  ${bdt(bal)}`,
+          `REF ${this.ctx.serial}`
+        ];
+      }
+      this.ctx.printReceipt = true;
+      this.log('TX', `CASH DEPOSIT (CODE 20) ACCEPTED ${bdt(total)} - EJECTING CARD FOR RECEIPT`);
+      this.ejectCard('RECEIPT');
+    });
+  }
+
+  private failTx(kind: TxKind, title: string, lines: string[], canContinue: boolean) {
+    const ds = this.state.deposit.status;
+    if (kind === 'DEP' && countOfNotes(this.state.deposit.notes) > 0 && (ds === 'ACCEPTING' || ds === 'COUNTING' || ds === 'REVIEW')) {
+      this.returnEscrow(() => {
+        this.resetDeposit();
+        this.showResult(false, title, [...lines, 'YOUR NOTES WERE RETURNED'], canContinue);
+      });
+      return;
+    }
+    this.showResult(false, title, lines, canContinue);
+  }
+
+  // =========================================================================
+  // WALLET (favourite cards) - search a card on the host by PAN, then save it. The PIN is never stored.
+  // =========================================================================
+  async lookupCard(panIn: string): Promise<{ ok: boolean; message: string; card?: WalletCard }> {
+    const pan = panIn.replace(/\D/g, '');
+    if (pan.length < 13 || pan.length > 19) return { ok: false, message: 'Enter the full card number (13 to 19 digits).' };
+    const mk = (name: string, expiry: string, dd?: string): WalletCard => ({ pan, name: name || 'CARDHOLDER', expiry: (expiry || '2912').slice(0, 4), addedAt: nowStamp(), ...(dd ? { track2dd: dd } : {}) });
+    const local = this.host.state.accounts.find((a) => a.pan === pan);
+    if (this.state.hostMode === 'LOCAL') {
+      return local ? { ok: true, message: 'Card found on the embedded host.', card: mk(local.name, local.expiry) } : { ok: false, message: 'Card not found on the embedded host.' };
+    }
+    const base = this.state.hostUrl.replace(/\/$/, '');
+    try {
+      const r = await fetch(`${base}/api/atm-terminals/card-lookup/${pan}`);
+      if (r.ok) {
+        const d = await r.json();
+        const warn = d.status && d.status !== 'ACTIVE' ? ` (card status: ${d.status})` : '';
+        this.log('INFO', `WALLET SEARCH ${maskPan(pan)} FOUND ON HOST${warn}`);
+        const found = mk(d.name, d.expiry, d.track2_dd);
+        if (d.chip) found.chip = d.chip; // [atm_chip] chip personalisation from the host
+        return { ok: true, message: `Card found on Baobab Host${warn}${d.chip ? ' - EMV chip card' : ''}.`, card: found };
+      }
+      const sr = await fetch(`${base}/api/atm-terminals/by-atm-id/${encodeURIComponent(this.state.atmId)}/sync`);
+      if (sr.ok) {
+        const sd = await sr.json();
+        const hit = (sd.wallet_cards || []).find((w: { pan: string }) => w.pan === pan);
+        if (hit) {
+          this.log('INFO', `WALLET SEARCH ${maskPan(pan)} FOUND ON HOST (PROFILE SYNC)`);
+          return { ok: true, message: 'Card found on Baobab Host.', card: mk(hit.name, hit.expiry) };
+        }
+      }
+      if (local) return { ok: true, message: 'Card found on the embedded host only.', card: mk(local.name, local.expiry) };
+      return { ok: false, message: `No card ${maskPan(pan)} on the host.` };
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (local) return { ok: true, message: 'Host not reachable - card found on the embedded host.', card: mk(local.name, local.expiry) };
+      return { ok: false, message: `Cannot reach the host at ${base}: ${msg}` };
+    }
+  }
+
+  // =========================================================================
+  // [atm_chip] EMV 4.4 CCD chip helpers
+  // =========================================================================
+  setChipFail(v: boolean) {
+    this.patch({ chipFail: v });
+    this.log('INFO', v ? 'CHIP FAILURE SIMULATION ON - NEXT CARD READ FALLS BACK TO MAGSTRIPE' : 'CHIP FAILURE SIMULATION OFF');
+  }
+
+  clearChipSession() {
+    this.patch({ chip: emptySession() });
+  }
+
+  /** write the chip counters (ATC, PIN tries ...) back into the wallet card so they survive between sessions */
+  private updateWalletChipState() {
+    const k = this.ctx.emv;
+    const pan = this.state.card?.pan;
+    if (!k || !pan) return;
+    this.patch({ wallet: this.state.wallet.map((w) => (w.pan === pan && w.chip ? { ...w, chip: { ...w.chip, state: { ...k.chip.state } } } : w)) });
+    this.persist();
+  }
+
+  /** inspector tool: VERIFY an offline PIN on a wallet card's chip */
+  testChipPin(pan: string, pin: string): string {
+    const w = this.state.wallet.find((x) => x.pan === pan);
+    if (!w?.chip) return 'This wallet card has no chip.';
+    const k = new EmvKernel(w.chip);
+    if (!k.readCard()) return 'Chip could not be read.';
+    const r = k.verifyOfflinePin(pin);
+    this.patch({
+      wallet: this.state.wallet.map((x) => (x.pan === pan && x.chip ? { ...x, chip: { ...x.chip, state: { ...k.chip.state } } } : x)),
+      chip: { ...k.snap }
+    });
+    this.persist();
+    this.log('INFO', `CHIP VERIFY (OFFLINE PIN) ${maskPan(pan)}: SW ${r.sw} ${r.message}`);
+    return `SW ${r.sw} - ${r.message}`;
+  }
+
+  /** inspector tool: fetch the card's chip again from the host (after the host re-personalised it) */
+  async refreshWalletChip(pan: string): Promise<string> {
+    const r = await this.lookupCard(pan);
+    if (!r.ok || !r.card?.chip) return r.ok ? 'The host sent no chip data for this card.' : r.message;
+    this.patch({ wallet: this.state.wallet.map((w) => (w.pan === pan ? { ...w, chip: r.card!.chip } : w)) });
+    this.persist();
+    this.log('INFO', `CHIP DATA OF ${maskPan(pan)} REFRESHED FROM HOST (ATC ${r.card.chip.state.atc})`);
+    return `Chip refreshed from the host: ATC ${r.card.chip.state.atc}, PIN tries ${r.card.chip.state.pin_try_counter}.`;
+  }
+
+  /** inspector tool: refresh chip profiles for all cards currently saved in the wallet */
+  async refreshAllWalletChips(): Promise<string> {
+    if (!this.state.wallet.length) return 'No cards in wallet to refresh.';
+    let updated = 0;
+    const nextWallet = [...this.state.wallet];
+    for (let i = 0; i < nextWallet.length; i++) {
+      const r = await this.lookupCard(nextWallet[i].pan);
+      if (r.ok && r.card?.chip) {
+        nextWallet[i] = { ...nextWallet[i], chip: r.card.chip, ...(r.card.track2dd ? { track2dd: r.card.track2dd } : {}) };
+        updated++;
+      }
+    }
+    this.patch({ wallet: nextWallet });
+    this.persist();
+    this.log('INFO', `WALLET CHIPS REFRESHED: ${updated}/${nextWallet.length} UPDATED FROM HOST`);
+    return `Refreshed ${updated} of ${nextWallet.length} wallet card(s) from host.`;
+  }
+
+  addToWallet(card: WalletCard) {
+    const rest = this.state.wallet.filter((w) => w.pan !== card.pan);
+    this.patch({ wallet: [...rest, card] });
+    this.log('INFO', `CARD ${maskPan(card.pan)} ADDED TO WALLET`);
+    this.persist();
+  }
+
+  removeFromWallet(pan: string) {
+    this.patch({ wallet: this.state.wallet.filter((w) => w.pan !== pan) });
+    this.log('INFO', `CARD ${maskPan(pan)} REMOVED FROM WALLET`);
+    this.persist();
+  }
+
+
+  clearRejectBin() {
+    const n = this.state.rejectBin;
+    this.patch({ rejectBin: 0 });
+    this.log('INFO', `REJECT BIN EMPTIED (${n} NOTES)`);
+    this.addCash({ event: 'CLEAR', card: 'SUPERVISOR', amount: 0, notes: [0, 0, 0, 0], status: 'OK', detail: `${n} NOTES REMOVED FROM REJECT BIN` });
+  }
+
+  clearJournal() {
+    this.patch({ journal: [], trace: [] });
+    this.log('INFO', 'ELECTRONIC JOURNAL CLEARED');
+  }
+
+  returnRetainedCards() {
+    this.host.state.accounts.forEach((a) => {
+      a.status = 'ACTIVE';
+      a.badTries = 0;
+    });
+    this.patch({ retained: [] });
+    this.log('INFO', 'RETAINED CARDS RETURNED TO CUSTOMERS, HOST CARD STATUS RESET');
+    this.persist();
+  }
+
+  // =========================================================================
+  // PRODUCTION 2-COMPONENT OR 3-COMPONENT TMK KEY CEREMONY WITH KCV CHECK
+  // =========================================================================
+  loadTmkComponents(c1: string, c2: string, c3?: string, expectedKcv?: string): { ok: boolean; message: string; tmk?: string; kcv?: string } {
+    const clean = (s: string) => s.replace(/\s/g, '').toUpperCase();
+    const a = clean(c1);
+    const b = clean(c2);
+    const d = c3 ? clean(c3) : '';
+    const isThree = Boolean(d);
+
+    if (!isHex(a, 32) || !isHex(b, 32) || (isThree && !isHex(d, 32))) {
+      return { ok: false, message: 'Each key component must be exactly 32 hexadecimal characters (128-bit double-length 3DES key).' };
+    }
+
+    let rawXor = xorHex(a, b);
+    if (isThree) {
+      rawXor = xorHex(rawXor, d);
+    }
+    const tmk = enforceDesOddParity(rawXor);
+    const finalKcv = kcv(tmk);
+
+    const rawXorKcv = kcv(rawXor);
+    if (expectedKcv && expectedKcv.trim()) {
+      const exp = clean(expectedKcv).slice(0, 6);
+      if (exp !== finalKcv && exp !== rawXorKcv) {
+        this.log('ERR', `TMK CEREMONY ABORTED: EXPECTED KCV ${exp} != CALCULATED KCV ${finalKcv}`);
+        sound.error();
+        return {
+          ok: false,
+          message: `KCV Mismatch! Calculated KCV is ${finalKcv} (Raw XOR KCV: ${rawXorKcv}), which does not match ${exp}.`
+        };
+      }
+    }
+
+    const methodLabel = isThree ? 'SUPERVISOR 3-COMPONENT XOR' : 'SUPERVISOR 2-COMPONENT XOR';
+    const keys = {
+      ...this.state.keys,
+      TMK: { name: 'TMK' as const, clear: tmk, kcv: finalKcv, valid: true, method: methodLabel, updated: nowStamp() },
+      TPK: { ...this.state.keys.TPK, valid: false },
+      TAK: { ...this.state.keys.TAK, valid: false }
+    };
+    this.patch({ keys });
+    const kcvLog = isThree
+      ? `C1(${kcv(a)}) ^ C2(${kcv(b)}) ^ C3(${kcv(d)}) -> TMK KCV ${finalKcv}`
+      : `C1(${kcv(a)}) ^ C2(${kcv(b)}) -> TMK KCV ${finalKcv}`;
+    this.log('INFO', `EPP KEY CEREMONY: ${kcvLog}`);
+    this.log('WARN', 'WORKING KEYS (TPK/TAK) INVALIDATED - DOWNLOAD WORKING KEYS FROM HOST');
+    if (this.state.mode === 'IN_SERVICE' && this.state.phase === 'IDLE') {
+      this.patch({ mode: 'SUPERVISOR' });
+    }
+    this.persist();
+    return {
+      ok: true,
+      tmk,
+      kcv: finalKcv,
+      message: `TMK loaded into EPP (${isThree ? '3-Component' : '2-Component'} XOR) · Final KCV: ${finalKcv}. Now click "Download Working Keys from Host" or "SyncHostTMK".`
+    };
+  }
+
+  /** Registers the newly assembled TMK directly in Baobab Host Key Management & syncs embedded host. */
+  async syncHostTmk(): Promise<{ ok: boolean; message: string }> {
+    const tmkClear = this.state.keys.TMK.clear;
+    const tmkKcv = this.state.keys.TMK.kcv;
+    this.host.state.tmk = tmkClear;
+    this.persist();
+
+    if (this.state.hostMode === 'HTTP') {
+      const targetUrl = this.state.hostUrl.replace(/\/$/, '');
+      try {
+        const res = await fetch(`${targetUrl}/api/atm-terminals/ceremony-sync-tmk`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            atm_id: this.state.atmId,
+            tmk_clear_hex: tmkClear,
+            tmk_kcv: tmkKcv,
+          }),
+        });
+        if (res.ok) {
+          const d = await res.json();
+          const t = nowStamp();
+          this.host.state.tpk = d.tpk_clear_hex;
+          this.host.state.tak = d.tak_clear_hex;
+          this.patch({
+            keys: {
+              TMK: { name: 'TMK', clear: d.tmk_clear_hex, kcv: d.tmk_kcv, valid: true, method: `CEREMONY IN_USE (${d.tmk_key_id})`, updated: t },
+              TPK: { name: 'TPK', clear: d.tpk_clear_hex, kcv: d.tpk_kcv, valid: true, method: `HOST KEYCHG (${d.tpk_key_id})`, updated: t },
+              TAK: { name: 'TAK', clear: d.tak_clear_hex, kcv: d.tak_kcv, valid: true, method: `HOST KEYCHG (${d.tak_key_id})`, updated: t },
+            },
+          });
+          this.persist();
+          this.log('INFO', `BAOBAB HOST MARKED TMK (${d.tmk_key_id} KCV ${d.tmk_kcv}) AS IN_USE & DOWNLOADED TPK (${d.tpk_kcv}) + TAK (${d.tak_kcv})`);
+          return {
+            ok: true,
+            message: `TMK (${d.tmk_key_id} · KCV ${d.tmk_kcv}) marked IN_USE in Baobab Host DB, and working keys TPK (${d.tpk_kcv}) & TAK (${d.tak_kcv}) loaded!`
+          };
+        }
+      } catch {
+        /* fallback to local */
+      }
+    }
+    this.log('INFO', `HOST TMK SET TO TERMINAL TMK (KCV ${tmkKcv})`);
+    return { ok: true, message: `Host TMK set to match Terminal TMK (KCV ${tmkKcv}).` };
+  }
+
+  /** Host sends new TPK/TAK encrypted under its TMK; terminal decrypts with its own TMK and checks KCVs. */
+  hostSendsNewKeys(): { ok: boolean; message: string } {
+    const kc = this.host.generateKeyChange(this.state.luno);
+    this.addTrace('HOST→ATM', kc.message);
+    const f = kc.message.split('\x1c');
+    const dec = (enc: string) => tdesEcb(this.state.keys.TMK.clear, enc.slice(0, 16), true) + tdesEcb(this.state.keys.TMK.clear, enc.slice(16, 32), true);
+    const tpk = dec(f[4]);
+    const tak = dec(f[6]);
+    const okTpk = kcv(tpk) === f[5];
+    const okTak = kcv(tak) === f[7];
+    if (!okTpk || !okTak) {
+      this.log('ERR', `KEY CHANGE REJECTED - KCV MISMATCH (TPK ${okTpk ? 'OK' : 'BAD'}, TAK ${okTak ? 'OK' : 'BAD'}). TMK OUT OF SYNC WITH HOST`);
+      this.sendStatus22('9', 'K01;KEYCHG KCV MISMATCH');
+      return { ok: false, message: 'KCV mismatch: terminal TMK differs from the host TMK. Click "Set Host TMK to Match" first.' };
+    }
+    const t = nowStamp();
+    this.host.state.tpk = tpk;
+    this.host.state.tak = tak;
+    this.patch({
+      keys: {
+        ...this.state.keys,
+        TPK: { name: 'TPK', clear: tpk, kcv: kcv(tpk), valid: true, method: 'HOST EXTENDED KEY CHANGE (3)', updated: t },
+        TAK: { name: 'TAK', clear: tak, kcv: kcv(tak), valid: true, method: 'HOST EXTENDED KEY CHANGE (3)', updated: t }
+      }
+    });
+    this.log('INFO', `NEW TPK (KCV ${kcv(tpk)}) AND TAK (KCV ${kcv(tak)}) DECRYPTED UNDER TMK & LOADED`);
+    this.sendStatus22('B', 'KEYCHG OK');
+    this.persist();
+    return { ok: true, message: `New TPK (KCV ${kcv(tpk)}) & TAK (KCV ${kcv(tak)}) decrypted under TMK and activated!` };
+  }
+
+  loadTpkClearOnTerminal(hex: string): string | null {
+    const h = hex.replace(/\s/g, '').toUpperCase();
+    if (!isHex(h, 32)) return 'TPK must be 32 hex characters.';
+    this.patch({
+      keys: { ...this.state.keys, TPK: { name: 'TPK', clear: h, kcv: kcv(h), valid: true, method: 'MANUAL CLEAR LOAD (TERMINAL ONLY)', updated: nowStamp() } }
+    });
+    this.log('WARN', `TPK MANUALLY LOADED, KCV ${kcv(h)} - HOST NOT UPDATED`);
+    this.persist();
+    return null;
+  }
+
+  resetKeysToDefault() {
+    this.host.state.tmk = DEFAULT_TMK;
+    this.host.state.tpk = DEFAULT_TPK;
+    this.host.state.tak = DEFAULT_TAK;
+    this.patch({ keys: defaultKeys() });
+    this.log('INFO', 'KEYS RESET TO FACTORY DEFAULTS ON TERMINAL AND HOST');
+    this.persist();
+  }
+
+  setHost(mode: 'LOCAL' | 'HTTP', url: string, atmId?: string) {
+    const cleanUrl = (url || 'http://127.0.0.1:8000').trim().replace(/\/$/, '');
+    this.remote.url = cleanUrl;
+    const nextAtmId = (atmId || this.state.atmId || 'BASIA001').trim().toUpperCase();
+    this.patch({ hostMode: mode, hostUrl: cleanUrl, atmId: nextAtmId, hostOnline: true });
+    this.log('INFO', `HOST LINK -> ${mode} (${cleanUrl}) ATM_ID=${nextAtmId}`);
+    this.persist();
+  }
+
+  async syncFromHost(atmIdInput: string, hostUrlInput?: string): Promise<{ ok: boolean; message: string }> {
+    const cleanId = (atmIdInput || this.state.atmId || 'BASIA001').trim().toUpperCase();
+    const targetUrl = (hostUrlInput || this.state.hostUrl || 'http://127.0.0.1:8000').trim().replace(/\/$/, '');
+    try {
+      const res = await fetch(`${targetUrl}/api/atm-terminals/by-atm-id/${encodeURIComponent(cleanId)}/sync`);
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        return { ok: false, message: err.detail || `ATM ID '${cleanId}' not found on Baobab Host (HTTP ${res.status})` };
+      }
+      const data = await res.json();
+      const term = data.terminal;
+      const t = nowStamp();
+
+      const mappedCassettes: Cassette[] = (term.cassettes || []).slice(0, 4).map((c: any, i: number) => ({
+        id: Number(c.id || i + 1),
+        label: c.label || `CASSETTE ${i + 1}`,
+        denom: Number(c.denom || 500),
+        count: Number(c.count ?? 1000),
+        initial: Number(c.initial ?? c.count ?? 1000),
+        dispensed: Number(c.dispensed ?? 0),
+        low: Number(c.low ?? 100),
+        capacity: Number(c.capacity ?? DEFAULT_CAPACITY),
+        deposited: Number(c.deposited ?? 0),
+        disabled: c.disabled === true || String(c.status ?? '').toUpperCase() === 'DISABLED',
+      }));
+
+      const tmkClear = term.keys?.TMK?.clear_hex || this.state.keys.TMK.clear;
+      const tpkClear = term.keys?.TPK?.clear_hex || this.state.keys.TPK.clear;
+      const takClear = term.keys?.TAK?.clear_hex || this.state.keys.TAK.clear;
+
+      this.host.state.tmk = tmkClear;
+      this.host.state.tpk = tpkClear;
+      this.host.state.tak = takClear;
+
+      if (Array.isArray(data.wallet_cards) && data.wallet_cards.length > 0) {
+        this.host.state.accounts = data.wallet_cards.map((wc: any) => ({
+          pan: wc.pan,
+          name: wc.name,
+          expiry: wc.expiry || '2912',
+          pin: wc.pin || '1234',
+          balance: Number(wc.balance ?? 50000),
+          status: wc.status === 'ACTIVE' ? 'ACTIVE' : 'BLOCKED',
+          badTries: 0,
+          history: [],
+        }));
+      }
+
+      this.remote.url = targetUrl;
+      this.patch({
+        atmId: term.atm_id,
+        luno: String(term.luno || '001').padStart(3, '0'),
+        bankName: term.institution_name || 'BANK ASIA PLC',
+        terminalName: term.terminal_name || term.atm_id,
+        location: term.location || '',
+        city: term.city || '',
+        mode: (term.terminal_status === 'OUT_OF_SERVICE' || term.terminal_status === 'SUPERVISOR') ? term.terminal_status : 'IN_SERVICE',
+        cassettes: mappedCassettes.length === 4 ? mappedCassettes : this.state.cassettes,
+        keys: {
+          TMK: { name: 'TMK', clear: tmkClear, kcv: term.keys?.TMK?.kvc || kcv(tmkClear), valid: true, method: `HOST TAG (${term.tmk_key_id})`, updated: t },
+          TPK: { name: 'TPK', clear: tpkClear, kcv: term.keys?.TPK?.kvc || kcv(tpkClear), valid: true, method: `HOST TAG (${term.tpk_key_id})`, updated: t },
+          TAK: { name: 'TAK', clear: takClear, kcv: term.keys?.TAK?.kvc || kcv(takClear), valid: true, method: `HOST TAG (${term.tak_key_id})`, updated: t },
+        },
+        tek: term.keys?.TEK?.clear_hex ? { clear: term.keys.TEK.clear_hex, kcv: term.keys.TEK.kvc || kcv(term.keys.TEK.clear_hex) } : null,
+        hostMode: 'HTTP',
+        hostUrl: targetUrl,
+        hostOnline: true,
+      });
+
+      this.addTrace('HOST→ATM', `3\x1c${term.luno}\x1c\x1cCONFIG_SYNC\x1cATM=${term.atm_id};BANK=${term.institution_name};TMK_KCV=${term.keys?.TMK?.kvc};TPK_KCV=${term.keys?.TPK?.kvc}`);
+      this.log('INFO', `SYNCED ATM '${term.atm_id}' (LUNO ${term.luno}) UNDER ${term.institution_name} (${term.location}, ${term.city})`);
+      this.persist();
+      sound.attention();
+      return {
+        ok: true,
+        message: `LIVE! Synced ATM '${term.atm_id}' (LUNO ${term.luno}) under ${term.institution_name} (${term.location}, ${term.city}) · Cassettes: ${mappedCassettes.map((c) => `${c.denom}x${c.count}`).join(', ')} · TMK KCV: ${term.keys?.TMK?.kvc}`
+      };
+    } catch (e: any) {
+      sound.error();
+      return { ok: false, message: `Cannot reach Baobab Host at ${targetUrl}: ${e?.message || e}` };
+    }
+  }
+
+  factoryReset() {
+    try {
+      localStorage.removeItem(STORE_KEY);
+    } catch {
+      /* ignore */
+    }
+    window.location.reload();
+  }
+}
+
+export function fdkLabels(s: AtmState): Partial<Record<FdkId, string>> {
+  if (s.mode !== 'IN_SERVICE') return {};
+  switch (s.phase) {
+    case 'PIN':
+      return { D: 'CANCEL' };
+    case 'MENU':
+      return {
+        F: 'CASH DEPOSIT',
+        G: 'FAST CASH 1,000',
+        H: 'FAST CASH 2,000',
+        I: 'FAST CASH 5,000',
+        A: 'CASH WITHDRAWAL',
+        B: 'BALANCE INQUIRY',
+        C: 'CHANGE PIN',
+        D: 'MINI STATEMENT'
+      };
+    case 'AMOUNT':
+      return { I: 'BACK', D: 'CONFIRM' };
+    case 'DEPOSIT':
+      if (s.deposit.status === 'REVIEW') return { I: 'CANCEL DEPOSIT', B: 'ADD MORE NOTES', D: 'CONFIRM DEPOSIT' };
+      return s.deposit.status === 'ACCEPTING' || s.deposit.status === 'COUNTING' ? { I: 'CANCEL DEPOSIT', D: 'CONFIRM DEPOSIT' } : {};
+    case 'OLDPIN':
+    case 'NEWPIN':
+    case 'NEWPIN2':
+      return { D: 'CANCEL' };
+    case 'INFO':
+      return { A: 'PRINT RECEIPT & EXIT', B: 'ANOTHER TRANSACTION', D: 'EXIT' };
+    case 'RESULT':
+      return s.result?.canContinue ? { B: 'CONTINUE', D: 'EXIT' } : s.cardSlot === 'INSIDE' ? { D: 'EXIT' } : {};
+    default:
+      return {};
+  }
+}
+
+export const engine = new AtmEngine();

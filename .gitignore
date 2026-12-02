@@ -1,0 +1,25 @@
+﻿# Virtual environments & dependencies
+.venv/
+backend/.venv/
+venv/
+node_modules/
+frontend/node_modules/
+frontend/dist/
+__pycache__/
+*.py[cod]
+
+# Patch scripts, backups & local databases
+.patch_backups/
+_backup_*/
+patch_*.py
+*.db
+*.sqlite3
+*.log
+
+# Environment & OS files
+.env
+.env.local
+frontend/.env
+frontend/.env.local
+.DS_Store
+Thumbs.db
