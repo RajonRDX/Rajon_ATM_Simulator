@@ -80,8 +80,9 @@ export function Supervisor({
   const [tpkManual, setTpkManual] = useState('00112233445566778899AABBCCDDEEFF');
 
   // Host Sync & Cloud Keep-Alive state
-  const [url, setUrl] = useState(st.hostUrl || 'http://127.0.0.1:8000');
-  const [atmIdInput, setAtmIdInput] = useState(st.atmId || 'BASIA001');
+  // [atm_env_defaults] Fall back to Vite .env defaults when opening in a fresh browser
+  const [url, setUrl] = useState(st.hostUrl || (import.meta.env?.VITE_HOST_URL || 'http://127.0.0.1:8000').trim().replace(/\/+$/, ''));
+  const [atmIdInput, setAtmIdInput] = useState(st.atmId || (import.meta.env?.VITE_ATM_ID || 'BASIA001').trim());
   const [hostMode, setHostMode] = useState<'LOCAL' | 'HTTP'>(st.hostMode);
   const [hostTerminals, setHostTerminals] = useState<any[]>([]);
   const [syncing, setSyncing] = useState(false);

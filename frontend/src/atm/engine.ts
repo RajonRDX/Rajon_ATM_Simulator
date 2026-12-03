@@ -49,6 +49,14 @@ const EMV_TXN_TYPE: Record<string, string> = { PV: '31', WD: '01', DEP: '21', BA
 import { tdesCbcEncryptText } from './crypto';
 import { EmvCardKernel } from './emvKernel';
 
+// [atm_env_defaults] Read production Host URL / ATM ID / Mode from Vite .env
+const _ENV_HOST_URL = ((import.meta.env?.VITE_HOST_URL ?? '').trim().replace(/\/+$/, '')) || 'http://127.0.0.1:8000';
+const _ENV_ATM_ID = (import.meta.env?.VITE_ATM_ID ?? '').trim() || 'BASIA001';
+const _ENV_HOST_MODE: 'LOCAL' | 'HTTP' =
+  (import.meta.env?.VITE_HOST_MODE ?? '').trim().toUpperCase() === 'HTTP' || Boolean((import.meta.env?.VITE_HOST_URL ?? '').trim())
+    ? 'HTTP'
+    : 'LOCAL';
+
 const STORE_KEY = 'qcash-atm3d.v2';
 const IDLE_MS = 45000;
 const CARD_TAKE_MS = 25000;
@@ -73,7 +81,7 @@ interface Persisted {
   host: HostState;
   retained: string[];
   txCount: number;
-  hostMode: 'LOCAL' | 'HTTP';
+  hostMode: _ENV_HOST_MODE | 'HTTP';
   hostUrl: string;
   wallet?: WalletCard[];
   tek?: { clear: string; kcv: string } | null;
@@ -158,7 +166,7 @@ export class AtmEngine {
     const saved = this.load();
     this.host = new LocalHost(saved?.host ?? defaultHostState());
     this.host.onChange = () => this.persist();
-    const initialHostUrl = saved?.hostUrl ?? 'http://127.0.0.1:8000';
+    const initialHostUrl = saved?.hostUrl ?? _ENV_HOST_URL;
     this.remote = new HttpHost(initialHostUrl);
     this.state = {
       atmId: saved?.atmId ?? 'BASIA001',
@@ -1816,7 +1824,7 @@ export class AtmEngine {
   }
 
   setHost(mode: 'LOCAL' | 'HTTP', url: string, atmId?: string) {
-    const cleanUrl = (url || 'http://127.0.0.1:8000').trim().replace(/\/$/, '');
+    const cleanUrl = (url || _ENV_HOST_URL).trim().replace(/\/$/, '');
     this.remote.url = cleanUrl;
     const nextAtmId = (atmId || this.state.atmId || 'BASIA001').trim().toUpperCase();
     this.patch({ hostMode: mode, hostUrl: cleanUrl, atmId: nextAtmId, hostOnline: true });
@@ -1826,7 +1834,7 @@ export class AtmEngine {
 
   async syncFromHost(atmIdInput: string, hostUrlInput?: string): Promise<{ ok: boolean; message: string }> {
     const cleanId = (atmIdInput || this.state.atmId || 'BASIA001').trim().toUpperCase();
-    const targetUrl = (hostUrlInput || this.state.hostUrl || 'http://127.0.0.1:8000').trim().replace(/\/$/, '');
+    const targetUrl = (hostUrlInput || this.state.hostUrl || _ENV_HOST_URL).trim().replace(/\/$/, '');
     try {
       const res = await fetch(`${targetUrl}/api/atm-terminals/by-atm-id/${encodeURIComponent(cleanId)}/sync`);
       if (!res.ok) {
