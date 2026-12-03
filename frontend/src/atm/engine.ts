@@ -81,7 +81,7 @@ interface Persisted {
   host: HostState;
   retained: string[];
   txCount: number;
-  hostMode: _ENV_HOST_MODE | 'HTTP';
+  hostMode: 'LOCAL' | 'HTTP';
   hostUrl: string;
   wallet?: WalletCard[];
   tek?: { clear: string; kcv: string } | null;
