@@ -1,0 +1,18 @@
+services:
+  - type: web
+    # [atm_rebrand_hide_creds]
+    name: rajon-simulator-atm-backend
+    runtime: python
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: HOST_MODE
+        value: HYBRID
+      - key: BAOBAB_HOST_URL
+        value: https://your-host-service.onrender.com
+      - key: SOFT_HSM_URL
+        value: https://your-hsm-service.onrender.com
