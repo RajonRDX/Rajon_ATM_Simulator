@@ -29,3 +29,6 @@ Thumbs.db
 backup/
 *.bak
 *.bak_*
+
+# Allow production Vite defaults for Netlify build
+!.env.production
