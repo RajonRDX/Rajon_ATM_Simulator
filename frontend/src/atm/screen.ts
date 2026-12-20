@@ -867,8 +867,17 @@ export function drawScreen(c: C, s: AtmState, t: number) {
     case 'CARD_READ':
       cardIcon(c, CX, 230, 1.6, 0, t);
       spinner(c, CX, 365, 26, t);
-      text(c, 'READING CARD', CX, 435, 30);
-      mono(c, 'PLEASE WAIT...', CX, 475, 19, DIM);
+      text(c, s.chip.entryMode === '07' ? 'READING CONTACTLESS CARD' : s.chip.entryMode === '02' ? 'READING MAGSTRIPE' : 'CHIP READING...', CX, 435, 28);
+      mono(c, s.chip.issuerCustody ? `${s.chip.issuerCustody}` : 'PLEASE WAIT...', CX, 475, 16, SKY);
+      return;
+    case 'ACCT_SELECT':
+      text(c, 'SELECT ACCOUNT TYPE', CX, 108, 30, GOLD);
+      text(c, 'Choose account for this session', CX, 144, 17, DIM, 'normal');
+      glass(c, 224, 196, 352, 160, 18);
+      mono(c, 'DE3 PROCESSING CODE DIGITS 3-4', CX, 248, 15, SKY);
+      text(c, 'SAVINGS (10) · CURRENT (20)', CX, 284, 18, '#ffffff');
+      text(c, 'CREDIT (30) · DEFAULT (00)', CX, 316, 18, MINT);
+      labels(c, s);
       return;
     case 'PIN':
       lockIcon(c, CX, 160, 1.4);
@@ -964,6 +973,33 @@ export function drawScreen(c: C, s: AtmState, t: number) {
       labels(c, s);
       return;
     }
+    case 'RECEIPT_OPT':
+      text(c, 'PRINT TRANSACTION RECEIPT?', CX, 120, 28, GOLD);
+      glass(c, 214, 180, 372, 150, 18);
+      text(c, 'Would you like a paper receipt?', CX, 232, 20, '#ffffff', 'normal');
+      mono(c, 'GREEN MODE SKIPS THERMAL PRINT', CX, 276, 15, MINT);
+      labels(c, s);
+      return;
+    case 'TRANSFER_ACCT':
+      text(c, 'FUND TRANSFER', CX, 100, 30, GOLD);
+      text(c, 'ENTER BENEFICIARY PAN OR ACCOUNT', CX, 140, 17, SKY);
+      glass(c, 214, 180, 372, 96, 18, 'rgba(0,0,0,0.35)', 'rgba(56,189,248,0.8)');
+      mono(c, s.transferTarget || '____ ____ ____ ____', CX, 228, 24, '#ffffff');
+      mono(c, /^\d{13,19}$/.test(s.transferTarget) ? 'DETECTED: CARD PAN (TCI 133)' : s.transferTarget.length >= 6 ? 'DETECTED: ACCOUNT NO (TCI 137)' : '6 TO 19 DIGITS VIA KEYPAD', CX, 312, 15, MINT);
+      banner(c, s, 490);
+      labels(c, s);
+      return;
+    case 'TRANSFER_AMT': {
+      text(c, 'TRANSFER AMOUNT', CX, 100, 30, GOLD);
+      const xamt = parseInt(s.amount || '0', 10);
+      glass(c, 214, 150, 372, 104, 20, 'rgba(0,0,0,0.35)', 'rgba(52,232,176,0.8)');
+      text(c, bdt(xamt), CX, 202, 38, '#ffffff');
+      mono(c, `TO: ${s.transferTarget}`, CX, 292, 16, SKY);
+      mono(c, 'PRESS ENTER OR CONFIRM TRANSFER', CX, 324, 15, DIM);
+      banner(c, s, 490);
+      labels(c, s);
+      return;
+    }
     case 'OLDPIN':
       lockIcon(c, CX, 160, 1.25);
       text(c, 'PIN CHANGE — STEP 1 OF 2', CX, 246, 20, GOLD);
@@ -984,9 +1020,10 @@ export function drawScreen(c: C, s: AtmState, t: number) {
       return;
     case 'PROCESSING':
       spinner(c, CX, 225, 44, t);
-      text(c, 'PLEASE WAIT', CX, 330, 34);
-      mono(c, 'CONTACTING HOST...', CX, 378, 19);
-      mono(c, 'PIN BLOCK ENCRYPTED UNDER TPK', CX, 412, 15, SKY);
+      text(c, 'PLEASE WAIT', CX, 326, 34);
+      mono(c, s.chip.arqc ? 'EMV ARQC VERIFYING WITH HOST...' : 'CONTACTING HOST...', CX, 374, 18);
+      mono(c, s.chip.arqc ? `ARQC ${s.chip.arqc} · PIN BLOCK TPK` : 'PIN BLOCK ENCRYPTED UNDER TPK', CX, 408, 15, SKY);
+      if (s.chip.issuerCustody) chip(c, s.chip.issuerCustody, CX, 454, 'rgba(16,185,129,0.2)', MINT, 12);
       return;
     case 'INFO': {
       const info = s.info;

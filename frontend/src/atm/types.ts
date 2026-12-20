@@ -6,8 +6,12 @@ export type Phase =
   | 'IDLE'
   | 'CARD_READ'
   | 'PIN'
+  | 'ACCT_SELECT'
   | 'MENU'
   | 'AMOUNT'
+  | 'RECEIPT_OPT'
+  | 'TRANSFER_ACCT'
+  | 'TRANSFER_AMT'
   | 'DEPOSIT'
   | 'OLDPIN'
   | 'NEWPIN'
@@ -20,6 +24,15 @@ export type Phase =
   | 'TAKE_RECEIPT'
   | 'THANKS'
   | 'CAPTURED';
+
+export type EntryModePref = '05' | '07' | '02' | '80';
+
+export interface EmvFaultConfig {
+  chipFail: boolean;
+  badArqc: boolean;
+  staleAtc: boolean;
+  tvrPreset: 'CLEAN' | 'CVM_FAIL' | 'PIN_LIMIT' | 'EXPIRED';
+}
 
 export type FaultId = 'CASH_JAM' | 'PRINTER_PAPER' | 'CARD_READER' | 'HOST_DOWN' | 'DEPOSIT_JAM';
 
@@ -58,6 +71,11 @@ export interface WalletCard {
   track2dd?: string;
   /** EMV 4.4 CCD chip personalisation received from the host (keeps ATC / PIN try counters) */
   chip?: ChipProfile;
+  hostOrigin?: 'RAJON_HOST' | 'WAY4_PEER' | 'LOCAL';
+  isOffUs?: boolean;
+  bankCode?: string;
+  accountNumber?: string;
+  hasEmvChip?: boolean;
 }
 
 export type DepositStatus = 'IDLE' | 'ACCEPTING' | 'COUNTING' | 'REVIEW' | 'STACKING' | 'RETURNING'; // [atm_deposit_flow_fix]
@@ -252,6 +270,11 @@ export interface AtmState {
   chip: ChipSessionSnapshot;
   /** simulate a damaged chip: the next read falls back to the magstripe */
   chipFail: boolean;
+  entryModePref: EntryModePref;
+  emvFaults: EmvFaultConfig;
+  requireAcctSelect: boolean;
+  selectedAcctType: '00' | '10' | '20' | '30';
+  transferTarget: string;
   /** Terminal Encryption Key (optional): when present Track 2 is sent encrypted ('TEK1:<hex>') */
   tek: { clear: string; kcv: string } | null;
   receipt: {

@@ -31,6 +31,7 @@ from .ndc_protocol import (
 )
 from .host_connector import (
     process_ndc_gateway_frame,
+    process_ndc_gateway_frame_ext,
     get_terminal_config,
     update_terminal_config,
     authorize_and_execute_ndc_transaction
@@ -441,6 +442,10 @@ async def websocket_atm(websocket: WebSocket):
 
 class NdcGatewayPayload(BaseModel):
     ndc: str
+    atm_id: Optional[str] = None
+    luno: Optional[str] = None
+    emv_de55: Optional[str] = None
+    emv_apdu_log: Optional[List[Dict[str, Any]]] = None
 
 
 # [atm_modern_suite] Render & Netlify Keep-Alive Health / Ping Endpoints
@@ -469,8 +474,15 @@ def api_ping():
 async def api_ndc_gateway(payload: NdcGatewayPayload):
     """
     Standard HTTP-to-NDC Gateway endpoint expected by Q-CASH 3D Frontend (`HttpHost.send`).
-    Accepts `{"ndc": "11<FS>001<FS>..."}` and returns `{"ndc": "4<FS>001<FS>..."}`.
+    Accepts `{"ndc": "11<FS>001<FS>...", "atm_id": ..., "emv_de55": ...}` and returns `{"ndc": ..., "emv": ...}`.
     """
-    reply_ndc = process_ndc_gateway_frame(payload.ndc)
-    await ws_manager.broadcast("NDC_GATEWAY_FRAME", {"request": payload.ndc, "reply": reply_ndc})
-    return {"ndc": reply_ndc}
+    meta = {
+        "atm_id": payload.atm_id,
+        "luno": payload.luno,
+        "emv_de55": payload.emv_de55,
+        "emv_apdu_log": payload.emv_apdu_log,
+    }
+    res = process_ndc_gateway_frame_ext(payload.ndc, meta=meta)
+    reply_ndc = res.get("ndc")
+    await ws_manager.broadcast("NDC_GATEWAY_FRAME", {"request": payload.ndc, "reply": reply_ndc, "emv": res.get("emv")})
+    return {"ndc": reply_ndc, "emv": res.get("emv")}

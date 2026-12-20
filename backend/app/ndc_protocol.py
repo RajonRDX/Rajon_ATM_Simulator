@@ -114,30 +114,67 @@ def parse_terminal_ndc_message(raw_msg: str) -> Dict[str, Any]:
     msg_type = f[0] if f else ""
 
     if msg_type == "11" and len(f) >= 12:
+        import re as _re
         track2 = f[4]
+        is_tek = track2.startswith("TEK1:")
         pan = ""
-        if "=" in track2:
+        if "=" in track2 and not is_tek:
             pan = track2.lstrip(";").split("=")[0]
+        buf_b = f[9]
+        buf_c = f[10]
+        icc_raw = ""
+        emv_de55 = ""
+        entry_mode = ""
+        for _cand in f[11:]:
+            if (_cand or "").startswith("ICC="):
+                icc_raw = _cand
+                m_icc = _re.search(r"ICC=([0-9A-Fa-f]*)", _cand)
+                if m_icc:
+                    emv_de55 = m_icc.group(1).upper()
+                m_em = _re.search(r"EM=([0-9A-Za-z]{2,3})", _cand)
+                if m_em:
+                    entry_mode = m_em.group(1)
+                break
+        if not emv_de55:
+            m_emv = _re.search(r"EMV=([0-9A-Fa-f]+)", buf_c)
+            if m_emv:
+                emv_de55 = m_emv.group(1).upper()
+        acct_m = _re.search(r"ACCT=(\d{2})", buf_c)
+        dep_m = _re.search(r"DEP=([^;]+)", buf_c)
+        cst_m = _re.search(r"(?:CST|CAS)=([^;]+)", buf_c)
         return {
             "msg_type": "11",
             "luno": f[1],
             "coord": (f[3] or "0A")[1:2],
             "track2": track2,
+            "is_tek_encrypted": is_tek,
             "pan": pan,
             "opcode": (f[6] or "").strip()[:2],
             "opcode_raw": f[6],
-            "amount_minor": int(f[7] or "0"),
+            "amount_minor": int(f[7] or "0") if (f[7] or "").isdigit() else 0,
             "pin_buf": f[8],
-            "buf_b": f[9],
-            "buf_c": f[10],
+            "buf_b": buf_b,
+            "buf_c": buf_c,
+            "acct_type": acct_m.group(1) if acct_m else "",
+            "dep_notes": dep_m.group(1) if dep_m else "",
+            "cassette_status": cst_m.group(1) if cst_m else "",
+            "icc_raw": icc_raw,
+            "emv_de55": emv_de55,
+            "entry_mode": entry_mode,
             "raw_clean": clean
         }
     elif msg_type == "22":
+        import re as _re
+        info = f[4] if len(f) > 4 else ""
+        rev_m = _re.search(r"REV=(\d{4})", info)
+        emv_m = _re.search(r"EMV=([0-9A-Fa-f]+)", info)
         return {
             "msg_type": "22",
             "luno": f[1] if len(f) > 1 else "001",
             "descriptor": f[3] if len(f) > 3 else "",
-            "info": f[4] if len(f) > 4 else "",
+            "info": info,
+            "rev_serial": rev_m.group(1) if rev_m else "",
+            "emv_reversal_hex": emv_m.group(1).upper() if emv_m else "",
             "raw_clean": clean
         }
     elif msg_type == "12":

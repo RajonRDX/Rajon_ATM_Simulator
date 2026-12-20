@@ -211,7 +211,9 @@ export const OPCODE_NAME: Record<string, string> = {
   DP: 'Cash Deposit / CRM (ISO 8583 TranCode 20)',
   CA: 'Balance Inquiry (ISO 8583 TranCode 31)',
   EA: 'Mini Statement (ISO 8583 TranCode 71)',
-  DA: 'PIN Change (ISO 8583 TranCode 91)'
+  DA: 'PIN Change (ISO 8583 TranCode 91)',
+  FT: 'Fund Transfer / IBFT (ISO 8583 TranCode 133 / 137)',
+  FA: 'Fund Transfer / Account Transfer (ISO 8583 TranCode 133 / 137)'
 };
 
 const EMV_TAG_NAMES: Record<string, string> = {
@@ -418,19 +420,31 @@ export function decodeNdcFields(row: TraceRow, denoms?: number[]): DecodedField[
       9, 'm', 'Table D-2', 'General Purpose Buffer B', parts[9],
       parts[9]?.startsWith('NOTES=')
         ? `Cash Acceptor Escrow Note Breakdown: ${parts[9]}`
-        : parts[9]
-          ? 'New Encrypted PIN Block (PIN Change DA) / Auxiliary Data'
-          : 'Empty'
+        : (op.slice(0, 2).toUpperCase() === 'FT' || op.slice(0, 2).toUpperCase() === 'FA') && parts[9]
+          ? `Beneficiary PAN/Account Target (${parts[9]}) -> TCI ${/^\d{13,19}$/.test(parts[9]) ? '133' : '137'}`
+          : parts[9]
+            ? 'New Encrypted PIN Block (PIN Change DA) / Auxiliary Data'
+            : 'Empty'
     );
+    const bufC = parts[10] || '';
+    const acctTypeM = /ACCT=(\d{2})/.exec(bufC);
+    const acctLabelMap: Record<string, string> = { '00': 'Default', '10': 'Savings', '20': 'Current', '30': 'Credit' };
+    const bufCMeanings: string[] = [];
+    if (acctTypeM) bufCMeanings.push(`Account Type ACCT=${acctTypeM[1]} (${acctLabelMap[acctTypeM[1]] ?? 'Custom'}) -> DE3 digits 3-4`);
+    if (bufC.includes('DEP=')) bufCMeanings.push('CRM Deposit Note Count (DEP=)');
+    if (bufC.includes('CAS=')) bufCMeanings.push('Live Cassette Inventory & Supply Status (CAS=)');
     push(
-      10, 'n', 'Table D-2 · App.E', 'General Purpose Buffer C (Supplies / Aux)', parts[10],
-      parts[10]?.includes('CAS=') ? `Live Cassette Inventory & Supply Status (${parts[10]})` : parts[10] || 'Empty'
+      10, 'n', 'Table D-2 · App.E', 'General Purpose Buffer C (Supplies / ACCT / Aux)', bufC,
+      bufCMeanings.length ? `${bufCMeanings.join(' · ')} (${bufC})` : bufC || 'Empty'
     );
     push(11, 'r', 'Table D-2', 'Last Transaction Status Data', parts[11], parts[11] ? `Last status code '${parts[11]}'` : 'None');
     if (parts.length >= 14 && (parts[12] || '').startsWith('ICC=')) {
       const iccHex = extractIccHex(row);
       const tlvCount = parseEmvTlvHex(iccHex).length;
-      push(12, 'bd1/bd2', 'Table D-2 · Ch.12', 'Smart Card Data (EMV DE 55)', parts[12], `EMV Chip BER-TLV (${tlvCount} tags decoded — see EMV TLV view)`, '#34d399');
+      const emM = /EM=([0-9A-Za-z]{2,3})/.exec(parts[12] || '');
+      const emLabelMap: Record<string, string> = { '05': '05 Contact EMV', '07': '07 Contactless EMV', '80': '80 Chip Fallback', '02': '02 Magstripe' };
+      const emDesc = emM ? `Entry Mode ${emLabelMap[emM[1]] ?? emM[1]} · ` : '';
+      push(12, 'bd1/bd2', 'Table D-2 · Ch.12', 'Smart Card Data (EMV DE 55)', parts[12], `${emDesc}EMV Chip BER-TLV (${tlvCount} tags decoded — see EMV TLV view)`, '#34d399');
       push(13, 'MAC', 'Ch.11', 'Message Authentication Code', parts[13], 'ANSI X9.19 Retail MAC (8 hex) computed under TAK', '#f472b6');
     } else if (parts[12] !== undefined) {
       push(12, 'MAC', 'Ch.11', 'Message Authentication Code', parts[12], 'ANSI X9.19 Retail MAC (8 hex) computed under TAK', '#f472b6');
@@ -451,11 +465,19 @@ export function decodeNdcFields(row: TraceRow, denoms?: number[]): DecodedField[
     const upd = parts[6] || '';
     const parsedUpd = parseUpdates(upd);
     const rc = parsedUpd.RC;
+    const updParts: string[] = [];
+    if (rc) updParts.push(`RC ${rc} (${RC_TEXT[rc] ?? 'Host specific'})`);
+    if (parsedUpd.BAL) updParts.push(`Ledger Balance ৳${parsedUpd.BAL}`);
+    if (parsedUpd.ROUTE) updParts.push(`Route ${parsedUpd.ROUTE}`);
+    if (parsedUpd.STAN) updParts.push(`STAN ${parsedUpd.STAN}`);
+    if (parsedUpd.RRN) updParts.push(`RRN ${parsedUpd.RRN}`);
+    if (parsedUpd.TXID) updParts.push(`Host TX ${parsedUpd.TXID}`);
+    if (parsedUpd.DE32) updParts.push(`DE32 ${parsedUpd.DE32}`);
+    if (parsedUpd.ICC) updParts.push('EMV Tag 91 ARPC + Scripts');
+    if (parsedUpd.SAC) updParts.push(`2nd AC ${parsedUpd.SAC}`);
     push(
-      6, 'n/o', 'Table D-12', 'Host Updates (RC / MSG / BAL / ICC)', upd,
-      rc
-        ? `RC ${rc} (${RC_TEXT[rc] ?? 'Host specific'})${parsedUpd.BAL ? ` · Ledger Balance ৳${parsedUpd.BAL}` : ''}${parsedUpd.ICC ? ' · EMV Tag 91 ARPC + Tag 8A ARC' : ''}`
-        : 'Host screen/update fields',
+      6, 'n/o', 'Table D-12', 'Host Updates (RC / MSG / BAL / STAN / RRN / ROUTE / ICC)', upd,
+      updParts.length ? updParts.join(' · ') : 'Host screen/update fields',
       rc ? (rc === '00' ? '#4ade80' : '#f87171') : '#fde047'
     );
     const cf = parts[7] || '';
@@ -479,12 +501,16 @@ export function decodeNdcFields(row: TraceRow, denoms?: number[]): DecodedField[
       desc === 'B' || desc === '9' ? '#4ade80' : desc === '8' || desc === 'C' ? '#f87171' : '#38bdf8'
     );
     const info = parts[4] || '';
+    const revM = /REV=(\d{4})/.exec(info);
+    const emvRevM = /EMV=([0-9A-Fa-f]+)/.exec(info);
     const subMeaning =
       desc === 'F' && info
         ? `${TERMINAL_STATE_SUB[info[0]] ?? 'Terminal State Data'}: ${info.slice(1)}`
-        : info.includes('CAS=')
-          ? `Transaction completion & live cassette counters (${info})`
-          : info || 'Ready';
+        : desc === '9' && revM
+          ? `Auto-Reversal Serial=${revM[1]}${emvRevM ? ` · EMV Reversal Tags (${parseEmvTlvHex(emvRevM[1]).length} tags)` : ''} · ${info}`
+          : info.includes('CAS=')
+            ? `Transaction completion & live cassette counters (${info})`
+            : info || 'Ready';
     push(4, 'g1..gn', 'Table D-5 · Ch.9', 'Status Information', info, subMeaning);
     push(5, 'MAC', 'Ch.11', 'Message Authentication Code', parts[5], 'ANSI X9.19 Retail MAC (8 hex)', '#f472b6');
   } else if (cls === '23') {
@@ -594,6 +620,16 @@ export interface Conversation {
   nextState: string;
   dispense: string;
   hasIcc: boolean;
+  tranCode?: string;
+  route?: string;
+  stan?: string;
+  rrn?: string;
+  txId?: string;
+  de32?: string;
+  entryMode?: string;
+  arqc?: string;
+  arpc?: string;
+  secondAc?: string;
   flags: Flag[];
 }
 
@@ -625,8 +661,25 @@ export function buildConversations(rows: TraceRow[], opts: { luno?: string; seen
       const p = splitFrame(req);
       if (req.cls === '11') {
         c.op = (p[6] || '').trim();
+        const op2 = c.op.slice(0, 2).toUpperCase();
+        c.tranCode =
+          op2 === 'PV' ? '90'
+          : (op2 === 'AA' || op2 === 'BA') ? '10'
+          : op2 === 'DP' ? '20'
+          : op2 === 'CA' ? '31'
+          : op2 === 'EA' ? '71'
+          : op2 === 'DA' ? '91'
+          : (op2 === 'FT' || op2 === 'FA') ? (/^\d{13,19}$/.test((p[9] || '').trim()) ? '133' : '137')
+          : '10';
         c.amountMinor = /^\d+$/.test(p[7] || '') ? parseInt(p[7], 10) : null;
         c.hasIcc = (p[12] || '').startsWith('ICC=');
+        const emM = /EM=([0-9A-Za-z]{2,3})/.exec(p[12] || '');
+        if (emM) c.entryMode = emM[1];
+        if (c.hasIcc) {
+          const reqTlvs = parseEmvTlvHex(extractIccHex(req));
+          const t9f26 = reqTlvs.find((x) => x.tag === '9F26');
+          if (t9f26) c.arqc = t9f26.value;
+        }
         c.flags.push(...validateFrame(req, { luno: opts.luno }).filter((f) => f.level !== 'ok'));
       }
     }
@@ -639,6 +692,17 @@ export function buildConversations(rows: TraceRow[], opts: { luno?: string; seen
         c.approved = c.rc ? c.rc === '00' : null;
         c.nextState = p[3] || '';
         c.dispense = p[4] || '';
+        if (upd.ROUTE) c.route = upd.ROUTE;
+        if (upd.STAN) c.stan = upd.STAN;
+        if (upd.RRN) c.rrn = upd.RRN;
+        if (upd.TXID) c.txId = upd.TXID;
+        if (upd.DE32) c.de32 = upd.DE32;
+        if (upd.SAC) c.secondAc = upd.SAC;
+        if (upd.ICC) {
+          const respTlvs = parseEmvTlvHex(upd.ICC);
+          const t91 = respTlvs.find((x) => x.tag === '91');
+          if (t91) c.arpc = t91.value;
+        }
         c.flags.push(...validateFrame(rep, { luno: opts.luno }).filter((f) => f.level !== 'ok'));
       }
     }

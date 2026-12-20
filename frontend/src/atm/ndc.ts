@@ -137,6 +137,7 @@ export function buildRequest11(p: Req11 & { tak: string }): string {
 export function parseRequest11(raw: string): Req11 | null {
   const f = raw.split(FS);
   if (f[0] !== '11' || f.length < 12) return null;
+  const iccField = f.length >= 14 && (f[12] || '').startsWith('ICC=') ? f[12] : undefined;
   return {
     luno: f[1],
     coord: (f[3] || '').slice(1, 2),
@@ -145,7 +146,8 @@ export function parseRequest11(raw: string): Req11 | null {
     amountMinor: parseInt(f[7] || '0', 10) || 0,
     pinBuf: f[8],
     bufB: f[9],
-    bufC: f[10]
+    bufC: f[10],
+    ...(iccField ? { icc: iccField } : {})
   };
 }
 
@@ -224,17 +226,30 @@ export function buildKeyChange3(
 export function summarise(raw: string): { cls: string; summary: string } {
   const f = raw.split(FS);
   switch (f[0]) {
-    case '11':
+    case '11': {
+      const op = (f[6] || '').trim();
+      const acctM = /ACCT=(\d{2})/.exec(f[10] || '');
+      const emM = /EM=([0-9A-Za-z]{2,3})/.exec(f[12] || '');
       return {
         cls: '11',
         summary:
-          `Transaction Request  op='${(f[6] || '').trim()}'  amt=${(parseInt(f[7] || '0', 10) / 100).toFixed(2)}` +
+          `Transaction Request  op='${op}'  amt=${(parseInt(f[7] || '0', 10) / 100).toFixed(2)}` +
+          (acctM ? `  ACCT=${acctM[1]}` : '') +
+          (emM ? `  EM=${emM[1]}` : '') +
           (/^NOTES=/.test(f[9] || '') ? `  ${f[9]}` : '') +
           (decodeCas(f[10] || '').length ? `  cassettes=${decodeCas(f[10]).map((c) => `${c.count}x${c.denom}`).join('/')}` : '')
       };
+    }
     case '4': {
       const u = decodeUpdate(f[6] || '');
-      return { cls: '4', summary: `Transaction Reply  RC=${u.RC ?? '--'}  ${u.MSG ?? ''}  notes=${(f[4] || '').trim()}` };
+      return {
+        cls: '4',
+        summary: `Transaction Reply  RC=${u.RC ?? '--'}  ${u.MSG ?? ''}  notes=${(f[4] || '').trim()}` +
+          (u.ROUTE ? `  ROUTE=${u.ROUTE}` : '') +
+          (u.TXID ? `  TXID=${u.TXID}` : '') +
+          (u.STAN ? `  STAN=${u.STAN}` : '') +
+          (u.ICC ? '  ICC=91' : '')
+      };
     }
     case '22':
       return { cls: '22', summary: `Solicited Status  descriptor=${f[3]}  ${f[4] ?? ''}` };

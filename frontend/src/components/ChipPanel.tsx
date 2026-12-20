@@ -3,6 +3,7 @@ import type { AtmEngine } from '../atm/engine';
 import { useAtm } from '../scene/hooks';
 import { useAuth } from '../atm/auth';
 import { TAG_NAMES, decodeCvm, decodeIadSafe, parseTlvSafe } from '../atm/emvview';
+import { parseEmvTlvHex } from '../atm/ndcAnalysis';
 import { maskPan } from '../atm/util';
 
 type Tab = 'pipeline' | 'apdu' | 'data' | 'crypto' | 'tools';
@@ -135,6 +136,19 @@ export function ChipPanel({ engine }: { engine: AtmEngine }) {
     });
   }, [c.tags, tagFilter]);
 
+  const respTags = useMemo(() => (c.respDe55 ? parseEmvTlvHex(c.respDe55) : []), [c.respDe55]);
+  const tvrBits = useMemo(() => {
+    const hex10 = (c.tvrHex || '0000000000').padEnd(10, '0').slice(0, 10);
+    return [0, 1, 2, 3, 4].map((bi) => {
+      const b = parseInt(hex10.slice(bi * 2, bi * 2 + 2), 16) || 0;
+      return {
+        byte: bi + 1,
+        hex: hex10.slice(bi * 2, bi * 2 + 2),
+        bits: [7, 6, 5, 4, 3, 2, 1, 0].map((bit) => ({ bit: bit + 1, on: Boolean((b >> bit) & 1) }))
+      };
+    });
+  }, [c.tvrHex]);
+
   const tabs: [Tab, string][] = [
     ['pipeline', 'Pipeline'],
     ['apdu', `APDU (${pairedApdus.length})`],
@@ -153,11 +167,23 @@ export function ChipPanel({ engine }: { engine: AtmEngine }) {
               <div className="cchip" style={{ width: 32, height: 22 }} />
             </div>
             <div style={{ flex: 1, minWidth: 0 }}>
-              <div style={{ fontWeight: 700, fontSize: 14, display: 'flex', alignItems: 'center', gap: 8 }}>
+              <div style={{ fontWeight: 700, fontSize: 14, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                 <span>EMV 4.4 CCD Inspector</span>
                 <span className="pill" style={{ background: s.c + '28', color: s.c, border: `1px solid ${s.c}66` }}>
                   {s.t}
                 </span>
+                {c.issuerCustody && (
+                  <span
+                    className="pill"
+                    style={{
+                      background: c.issuerCustody.includes('WAY4') ? 'rgba(6,182,212,0.18)' : 'rgba(16,185,129,0.18)',
+                      color: c.issuerCustody.includes('WAY4') ? '#67e8f9' : '#6ee7b7',
+                      fontSize: 9.5
+                    }}
+                  >
+                    {c.issuerCustody}
+                  </span>
+                )}
               </div>
               <div style={{ color: '#8ea3bb', fontSize: 11 }}>
                 {c.card
@@ -351,6 +377,23 @@ export function ChipPanel({ engine }: { engine: AtmEngine }) {
                   </div>
                 ))
               )}
+              {respTags.length > 0 && (
+                <div style={{ marginTop: 10, paddingTop: 8, borderTop: '1px solid #1e3148' }}>
+                  <div style={{ fontSize: 11, color: '#38bdf8', fontWeight: 700, marginBottom: 4 }}>
+                    Issuer Response DE 55 ({respTags.length} tags)
+                  </div>
+                  {respTags.map((rt, idx) => (
+                    <div key={`${rt.tag}-${idx}`} style={{ padding: '4px 0', borderBottom: '1px solid #162436' }}>
+                      <div>
+                        <b style={{ color: '#38bdf8', fontFamily: 'Consolas, monospace' }}>{rt.tag}</b>{' '}
+                        <span style={{ color: '#94a3b8', fontSize: 11 }}>{rt.name}</span>
+                      </div>
+                      <div className="mono" style={{ color: '#7bf0b4', fontSize: 10.5 }}>{rt.value}</div>
+                      {rt.meaning && <div style={{ color: '#94a3b8', fontSize: 10 }}>{rt.meaning}</div>}
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 
@@ -377,7 +420,36 @@ export function ChipPanel({ engine }: { engine: AtmEngine }) {
               {/* Bitmask Chips */}
               <div style={{ marginTop: 8 }}>
                 <div style={{ fontSize: 10, color: '#93c5fd', fontWeight: 700, marginBottom: 4 }}>
-                  TVR (95): <span className="mono">{c.tvrHex || '0000000000'}</span>
+                  TVR (95): <span className="mono">{c.tvrHex || '0000000000'}</span> (40-Bit Matrix)
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: 4, marginBottom: 6 }}>
+                  {tvrBits.map((tb) => (
+                    <div key={tb.byte} style={{ background: '#07111e', border: '1px solid #1a2d44', borderRadius: 6, padding: '4px 5px', fontSize: 9.5 }}>
+                      <div style={{ color: '#93c5fd', fontWeight: 700, marginBottom: 2 }}>B{tb.byte} ({tb.hex})</div>
+                      <div style={{ display: 'flex', gap: 2 }}>
+                        {tb.bits.map((b) => (
+                          <span
+                            key={b.bit}
+                            title={`Byte ${tb.byte} Bit ${b.bit}: ${b.on ? '1' : '0'}`}
+                            style={{
+                              width: 11,
+                              height: 12,
+                              borderRadius: 2,
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              fontSize: 8.5,
+                              background: b.on ? '#ef4444' : '#132235',
+                              color: b.on ? '#fff' : '#64748b',
+                              fontWeight: b.on ? 700 : 400
+                            }}
+                          >
+                            {b.on ? '1' : '0'}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
                 </div>
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginBottom: 8 }}>
                   {(c.tvr.length ? c.tvr : ['No TVR flags set']).map((bit, i) => (
@@ -386,9 +458,13 @@ export function ChipPanel({ engine }: { engine: AtmEngine }) {
                     </span>
                   ))}
                 </div>
+                {c.cvmResultsHex && <Row k="CVM Results (9F34)" v={c.cvmResultsHex} />}
+                {(c.aipHex || c.tags['82']) && <Row k="AIP (82)" v={c.aipHex || c.tags['82'] || '-'} />}
+                {(c.iadHex || c.tags['9F10']) && <Row k="IAD/CVR (9F10)" v={c.iadHex || c.tags['9F10'] || '-'} />}
+                {c.scriptResults9f5b && <Row k="Script Results (9F5B)" v={c.scriptResults9f5b} />}
 
                 <div style={{ fontSize: 10, color: '#93c5fd', fontWeight: 700, marginBottom: 4 }}>
-                  TSI (9B): <span className="mono">{c.tsiHex || '0000'}</span> · AIP (82): <span className="mono">{c.tags['82'] || '-'}</span>
+                  TSI (9B): <span className="mono">{c.tsiHex || '0000'}</span> · AIP (82): <span className="mono">{c.aipHex || c.tags['82'] || '-'}</span>
                 </div>
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginBottom: 8 }}>
                   {[...c.tsi, ...c.aip].map((bit, i) => (
@@ -429,10 +505,34 @@ export function ChipPanel({ engine }: { engine: AtmEngine }) {
           {/* TAB: LAB TOOLS */}
           {tab === 'tools' && (
             <div className="pro-detail-box" style={{ maxHeight: 360 }}>
-              <label style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 10, cursor: 'pointer' }}>
-                <input type="checkbox" checked={st.chipFail} onChange={(e) => engine.setChipFail(e.target.checked)} />
-                <span>Simulate damaged chip (next card read triggers Entry Mode 80 magstripe fallback)</span>
-              </label>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 10, padding: '8px', background: '#07111e', borderRadius: 8, border: '1px solid #1b2d45' }}>
+                <div style={{ fontSize: 11, color: '#fbbf24', fontWeight: 700 }}>EMV Fault & Negative Test Controls</div>
+                <label style={{ flexDirection: 'row', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 11 }}>
+                  <input type="checkbox" checked={st.emvFaults.chipFail} onChange={(e) => engine.setEmvFaults({ chipFail: e.target.checked })} />
+                  <span>Simulate Chip Fail (Fallback EM=80)</span>
+                </label>
+                <label style={{ flexDirection: 'row', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 11 }}>
+                  <input type="checkbox" checked={st.emvFaults.badArqc} onChange={(e) => engine.setEmvFaults({ badArqc: e.target.checked })} />
+                  <span>Force Bad ARQC (9F26 corrupt → Issuer RC 85/05)</span>
+                </label>
+                <label style={{ flexDirection: 'row', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 11 }}>
+                  <input type="checkbox" checked={st.emvFaults.staleAtc} onChange={(e) => engine.setEmvFaults({ staleAtc: e.target.checked })} />
+                  <span>Force Stale ATC (9F36 replay → Issuer Decline)</span>
+                </label>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11 }}>
+                  <span style={{ color: '#94a3b8' }}>TVR Fault Preset:</span>
+                  <select
+                    value={st.emvFaults.tvrPreset}
+                    onChange={(e) => engine.setEmvFaults({ tvrPreset: e.target.value as typeof st.emvFaults.tvrPreset })}
+                    style={{ flex: 1, padding: '3px 6px', fontSize: 11 }}
+                  >
+                    <option value="CLEAN">Clean (0000000000)</option>
+                    <option value="CVM_FAIL">CVM Failed (0000040000 / 9F34=020001)</option>
+                    <option value="PIN_LIMIT">PIN Try Limit Exceeded (0000020000)</option>
+                    <option value="EXPIRED">Expired Application (0100000000)</option>
+                  </select>
+                </div>
+              </div>
 
               <div style={{ marginBottom: 10 }}>
                 <div style={{ fontSize: 11, color: '#93c5fd', fontWeight: 700, marginBottom: 4 }}>

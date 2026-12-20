@@ -4,6 +4,8 @@ import type {
   Cassette,
   CashLogRow,
   DepositState,
+  EmvFaultConfig,
+  EntryModePref,
   FaultId,
   FdkId,
   HostState,
@@ -45,9 +47,8 @@ import {
 } from './cash';
 import { buildReceipt } from './receipt';
 import { EmvKernel, emptySession } from './emvCcdKernel'; // [atm_chip]
-const EMV_TXN_TYPE: Record<string, string> = { PV: '31', WD: '01', DEP: '21', BAL: '31', MINI: '31', PIN: '90' }; // EMV tag 9C
+const EMV_TXN_TYPE: Record<string, string> = { PV: '31', WD: '01', DEP: '21', BAL: '31', MINI: '31', PIN: '90', XFER: '40' }; // EMV tag 9C
 import { tdesCbcEncryptText } from './crypto';
-import { EmvCardKernel } from './emvKernel';
 import type { HostProfile, LoadedKey, StepResult, TestKeysResult, VerifyRow } from './commissioning'; // [atm_commissioning_v4]
 
 // [atm_env_defaults] Read production Host URL / ATM ID / Mode from Vite .env
@@ -65,7 +66,7 @@ const CASH_TAKE_MS = 25000;
 const RECEIPT_TAKE_MS = 20000;
 export const FAST_CASH = [500, 1000, 2000, 5000];
 
-type TxKind = 'PV' | 'WD' | 'DEP' | 'BAL' | 'PIN' | 'MINI';
+type TxKind = 'PV' | 'WD' | 'DEP' | 'BAL' | 'PIN' | 'MINI' | 'XFER';
 
 interface Persisted {
   atmId?: string;
@@ -88,6 +89,8 @@ interface Persisted {
   tek?: { clear: string; kcv: string } | null;
   depositBin?: Record<number, number>;
   receipts?: ReceiptRecord[];
+  entryModePref?: EntryModePref;
+  requireAcctSelect?: boolean;
 }
 
 function defaultCassettes(): Cassette[] {
@@ -136,7 +139,6 @@ export class AtmEngine {
 
   host: LocalHost;
   private remote: HttpHost;
-  private emvKernel: EmvCardKernel | null = null;
 
   private ctx = {
     session: 0,
@@ -147,6 +149,7 @@ export class AtmEngine {
     coord: 0,
     serial: '',
     pending: null as Reply4 | null,
+    pendingWd: null as { amount: number; fast?: boolean } | null,
     receiptLines: [] as string[],
     printReceipt: false,
     afterCard: 'END' as 'CASH' | 'RECEIPT' | 'END',
@@ -160,7 +163,7 @@ export class AtmEngine {
     lastTitle: 'RECEIPT',
     emv: null as EmvKernel | null, // [atm_chip]
     emvActive: false,
-    entryMode: '02' as '05' | '80' | '02'
+    entryMode: '02' as '05' | '07' | '80' | '02'
   };
 
   constructor() {
@@ -192,6 +195,11 @@ export class AtmEngine {
       wallet: saved?.wallet ?? [],
       chip: emptySession(), // [atm_chip]
       chipFail: false,
+      entryModePref: saved?.entryModePref ?? '05',
+      emvFaults: { chipFail: false, badArqc: false, staleAtc: false, tvrPreset: 'CLEAN' },
+      requireAcctSelect: saved?.requireAcctSelect ?? false,
+      selectedAcctType: '00',
+      transferTarget: '',
       tek: saved?.tek ?? null,
       receipt: { status: 'NONE', lines: [], rows: [], cols: 32, id: 0 },
       receipts: saved?.receipts ?? [],
@@ -267,7 +275,9 @@ export class AtmEngine {
         wallet: s.wallet,
         tek: s.tek,
         depositBin: s.depositBin,
-        receipts: s.receipts.slice(0, 20)
+        receipts: s.receipts.slice(0, 20),
+        entryModePref: s.entryModePref,
+        requireAcctSelect: s.requireAcctSelect
       };
       localStorage.setItem(STORE_KEY, JSON.stringify(data));
     } catch {
@@ -331,7 +341,7 @@ export class AtmEngine {
 
   private setPhase(p: Phase) {
     this.patch({ phase: p });
-    const interactive: Phase[] = ['PIN', 'MENU', 'AMOUNT', 'DEPOSIT', 'OLDPIN', 'NEWPIN', 'NEWPIN2', 'INFO', 'RESULT'];
+    const interactive: Phase[] = ['PIN', 'ACCT_SELECT', 'MENU', 'AMOUNT', 'RECEIPT_OPT', 'TRANSFER_ACCT', 'TRANSFER_AMT', 'DEPOSIT', 'OLDPIN', 'NEWPIN', 'NEWPIN2', 'INFO', 'RESULT'];
     if (interactive.includes(p) && this.state.cardSlot === 'INSIDE') this.armIdle();
     else this.clearTimer('idle');
   }
@@ -353,6 +363,7 @@ export class AtmEngine {
     this.ctx.newPin1 = '';
     this.ctx.newPin2 = '';
     this.ctx.pending = null;
+    this.ctx.pendingWd = null;
     this.ctx.receiptLines = [];
     this.ctx.printReceipt = false;
     this.ctx.afterCard = 'END';
@@ -361,11 +372,10 @@ export class AtmEngine {
     this.ctx.dispensed = [];
     this.ctx.deposited = [];
     this.ctx.afterReturn = null;
-    this.emvKernel = null;
     this.ctx.emv = null; // [atm_chip]
     this.ctx.emvActive = false;
-    this.ctx.entryMode = '02';
-    this.patch({ pinLen: 0, amount: '', newPinLen: 0, result: null, info: null, banner: '', emv: null, chip: emptySession() });
+    this.ctx.entryMode = this.state.entryModePref || '02';
+    this.patch({ pinLen: 0, amount: '', newPinLen: 0, selectedAcctType: '00', transferTarget: '', result: null, info: null, banner: '', emv: null, chip: emptySession() });
   }
 
   private toIdle() {
@@ -407,11 +417,22 @@ export class AtmEngine {
       track2: `;${pan}=${who.expiry}201${(fav?.track2dd && fav.track2dd.length >= 8 ? fav.track2dd : `${pan.slice(-4)}00000`)}?`
     };
     // [atm_chip] a card with a host CCD chip is read like a production ATM (PSE/AID, GPO, READ RECORD) in afterCardRead()
-    if (fav?.chip) {
+    const pref = s.entryModePref || '05';
+    const isChipPref = pref === '05' || pref === '07';
+    if (fav?.chip && fav.chip.profile && isChipPref) {
       this.ctx.emv = new EmvKernel(fav.chip);
-      this.ctx.entryMode = '05';
+      this.ctx.entryMode = pref;
+    } else if (isChipPref && (fav?.hasEmvChip || fav?.isOffUs)) {
+      this.ctx.entryMode = pref;
+    } else if (pref === '02') {
+      this.ctx.entryMode = '02';
     }
-    this.patch({ card, cardSlot: 'INSERTING', phase: 'CARD_READ', chip: this.ctx.emv ? { ...emptySession(), reader: 'READING', entryMode: '05' } : emptySession() });
+    this.patch({
+      card,
+      cardSlot: 'INSERTING',
+      phase: 'CARD_READ',
+      chip: isChipPref ? { ...emptySession(), reader: 'READING', entryMode: pref, issuerCustody: fav?.isOffUs ? 'OFF-US WAY4 HSM :8002' : 'ON-US HSM :8001' } : emptySession()
+    });
     this.log('INFO', `CARD INSERTED ${maskPan(pan)} ON ATM ${s.atmId}`);
     sound.cardMove();
     this.setTimer('cardread', 1700, () => this.afterCardRead());
@@ -425,25 +446,89 @@ export class AtmEngine {
       return;
     }
     this.patch({ cardSlot: 'INSIDE' });
-    // [atm_emv_atc_sync] Always read the card chip's authoritative ATC & state from the card record (not stale terminal cache)
+    const pref = this.state.entryModePref || '05';
+    const failSim = this.state.chipFail || this.state.emvFaults.chipFail || pref === '80';
+    if (pref === '02') {
+      this.ctx.emv = null;
+      this.ctx.emvActive = false;
+      this.ctx.entryMode = '02';
+      this.patch({ chip: { ...emptySession(), reader: 'IDLE', entryMode: '02' } });
+      this.log('INFO', 'MAGSTRIPE SWIPE (EM=02) - TRACK 2 DATA CAPTURED');
+      this.setPhase('PIN');
+      return;
+    }
+    if (failSim) {
+      this.ctx.emv = null;
+      this.ctx.emvActive = false;
+      this.ctx.entryMode = '80';
+      this.patch({
+        chip: {
+          ...emptySession(),
+          reader: 'FALLBACK',
+          entryMode: '80',
+          error: 'Chip read failure simulated - Magstripe fallback (EM=80)',
+          steps: [{ n: 1, title: 'Fallback', ok: false, detail: 'Chip fail simulated; Track 2 read from magstripe (EM=80)' }]
+        }
+      });
+      this.log('WARN', 'CHIP READ FAILED (FALLBACK EM=80) - USING MAGSTRIPE');
+      this.setPhase('PIN');
+      return;
+    }
+
+    // Read authoritative card chip state from Host (On-Us or Off-Us WAY4 peer)
     if (this.state.card && this.state.hostMode === 'HTTP') {
       const pan = this.state.card.pan;
       const base = this.state.hostUrl.replace(/\/$/, '');
       const ctl = new AbortController();
-      const tm = window.setTimeout(() => ctl.abort(), 3000);
+      const tm = window.setTimeout(() => ctl.abort(), 3500);
       try {
         const res = await fetch(`${base}/api/atm-terminals/card-lookup/${encodeURIComponent(pan)}`, { signal: ctl.signal });
         if (res.ok) {
           const d = await res.json();
-          if (d?.chip) {
+          const custody = d?.is_offus ? `OFF-US ${d?.issuer_host || 'WAY4'} HSM :8002` : 'ON-US RAJON-HOST HSM :8001';
+          if (d?.chip?.profile) {
             this.ctx.emv = new EmvKernel(d.chip);
-            this.ctx.entryMode = '05';
+            this.ctx.entryMode = pref;
             this.patch({
               wallet: this.state.wallet.map((w) =>
-                w.pan === pan ? { ...w, chip: d.chip, ...(d.track2_dd ? { track2dd: d.track2_dd } : {}) } : w
-              )
+                w.pan === pan ? { ...w, chip: d.chip, isOffUs: Boolean(d.is_offus), hostOrigin: d.host_origin, ...(d.track2_dd ? { track2dd: d.track2_dd } : {}) } : w
+              ),
+              chip: { ...emptySession(), reader: 'OK', entryMode: pref, issuerCustody: custody, atc: d.chip.state?.atc ?? 0 }
             });
             this.persist();
+          } else if (d?.has_emv_chip || d?.is_offus || d?.chip?.emv_capable) {
+            // Off-Us or External-HSM card: chip cryptography runs live on Issuer HSM via /chip-tap in transact()
+            this.ctx.emv = null;
+            this.ctx.emvActive = true;
+            this.ctx.entryMode = pref;
+            const t2iso = d?.chip?.track2_iso ? `;${String(d.chip.track2_iso).replace(/^;/, '').replace(/\?$/, '')}?` : this.state.card.track2;
+            this.patch({
+              card: { ...this.state.card, track2: t2iso },
+              wallet: this.state.wallet.map((w) =>
+                w.pan === pan ? { ...w, isOffUs: Boolean(d.is_offus), hostOrigin: d.host_origin, hasEmvChip: true, ...(d.track2_dd ? { track2dd: d.track2_dd } : {}) } : w
+              ),
+              chip: {
+                ...emptySession(),
+                reader: 'OK',
+                entryMode: pref,
+                issuerCustody: custody,
+                atc: Number(d?.chip?.atc ?? 1),
+                card: {
+                  label: d?.is_offus ? `OFF-US ${d?.issuer_host || 'WAY4'} EMV` : 'RAJON-HOST EMV',
+                  aid: d?.chip?.aid || 'A0000000031010',
+                  pan,
+                  psn: d?.chip?.psn || '01',
+                  expiry: d?.expiry || this.state.card.expiry,
+                  scheme: d?.scheme || 'VISA',
+                  name: d?.name || this.state.card.name
+                },
+                steps: [{ n: 1, title: 'Select Application (Issuer Chip Directory)', ok: true, detail: `Custody: ${custody} · AID ${d?.chip?.aid || 'A0000000031010'}` }]
+              }
+            });
+            this.persist();
+            this.log('INFO', `CHIP READY (${custody}) - LIVE HSM ARQC ACTIVE ON ${pref === '07' ? 'CONTACTLESS' : 'CONTACT'} EMV`);
+            this.setPhase('PIN');
+            return;
           }
         }
       } catch {
@@ -452,31 +537,17 @@ export class AtmEngine {
         window.clearTimeout(tm);
       }
     }
-    if (this.ctx.emv) {   // [atm_chip] [atm_chip_sync] auto-sync active HSM provider chip key from Host before reading
-      if (this.state.hostMode === 'HTTP' && this.state.card && !this.state.chipFail) {
-        try {
-          const lk = await this.lookupCard(this.state.card.pan);
-          if (lk.ok && lk.card?.chip) {
-            const prevAtc = this.ctx.emv.chip.state.atc ?? 0;
-            const hostAtc = lk.card.chip.state?.atc ?? 0;
-            const mergedChip = { ...lk.card.chip, state: { ...lk.card.chip.state, atc: Math.max(prevAtc, hostAtc) } };
-            this.ctx.emv = new EmvKernel(mergedChip);
-            const panNow = this.state.card.pan;
-            this.patch({ wallet: this.state.wallet.map((w) => (w.pan === panNow ? { ...w, chip: mergedChip } : w)) });
-            this.persist();
-          }
-        } catch { /* keep cached wallet chip */ }
-      }
+    if (this.ctx.emv) {
       const k = this.ctx.emv;
-      const rd = this.state.chipFail ? null : k.readCard();
+      const rd = k.readCard();
       if (rd && this.state.card) {
         this.ctx.emvActive = true;
-        this.patch({ card: { ...this.state.card, track2: rd.track2 }, chip: { ...k.snap } });
-        this.log('INFO', `CHIP READ OK - ${k.snap.card?.label} AID ${k.snap.card?.aid}, TRACK 2 EQUIVALENT FROM CHIP, ATC ${k.chip.state.atc}`);
+        this.patch({ card: { ...this.state.card, track2: rd.track2 }, chip: { ...k.snap, entryMode: pref, issuerCustody: this.state.hostMode === 'HTTP' ? 'ON-US RAJON-HOST HSM :8001' : 'LOCAL SANDBOX' } });
+        this.log('INFO', `CHIP READ OK - ${k.snap.card?.label} AID ${k.snap.card?.aid}, ATC ${k.chip.state.atc}`);
         this.setPhase('PIN');
         return;
       }
-      const why = this.state.chipFail ? 'chip failure simulated' : k.snap.error || 'chip could not be read';
+      const why = k.snap.error || 'chip could not be read';
       this.ctx.emv = null;
       this.ctx.emvActive = false;
       this.ctx.entryMode = '80';
@@ -485,23 +556,7 @@ export class AtmEngine {
       this.setPhase('PIN');
       return;
     }
-    if (this.state.card) {
-      try {
-        const k = new EmvCardKernel(this.state.card.pan, this.state.card.name, this.state.card.expiry);
-        await k.loadProfile(this.state.hostMode === 'HTTP' ? this.state.hostUrl : null);
-        const init = k.initiateAndReadRecords();
-        this.emvKernel = k;
-        this.patch({
-          card: init.track2Ascii ? { ...this.state.card, track2: init.track2Ascii } : this.state.card,
-          emv: k.snapshot()
-        });
-        this.log('INFO', `EMV CHIP READ OK: AID=${init.aid} (${init.appLabel}) ATC=${init.atcHex} PTC=${init.ptc} TAG 57 TRACK2 CAPTURED`);
-      } catch (e) {
-        this.log('WARN', `EMV CHIP FALLBACK: ${e instanceof Error ? e.message : String(e)}`);
-      }
-    } else {
-      this.log('INFO', 'CARD READ OK - TRACK 2 DATA CAPTURED');
-    }
+    this.log('INFO', 'CARD READ OK - TRACK 2 DATA CAPTURED');
     this.setPhase('PIN');
   }
 
@@ -622,6 +677,42 @@ export class AtmEngine {
       return;
     }
 
+    if (ph === 'TRANSFER_ACCT') {
+      if (digit && s.transferTarget.length < 19) this.patch({ transferTarget: s.transferTarget + k, banner: '' });
+      else if (k === 'CLEAR') this.patch({ transferTarget: '', banner: '' });
+      else if (k === 'CANCEL') {
+        this.patch({ transferTarget: '', banner: '' });
+        this.setPhase('MENU');
+        return;
+      } else if (k === 'ENTER') {
+        if (s.transferTarget.length < 6) {
+          sound.error();
+          this.patch({ banner: 'ENTER 6 TO 19 DIGIT ACCOUNT OR PAN' });
+          return;
+        }
+        this.patch({ amount: '', banner: '' });
+        this.setPhase('TRANSFER_AMT');
+        return;
+      }
+      this.armIdle();
+      return;
+    }
+
+    if (ph === 'TRANSFER_AMT') {
+      if (digit && s.amount.length < 6) this.patch({ amount: (s.amount + k).replace(/^0+/, ''), banner: '' });
+      else if (k === 'CLEAR') this.patch({ amount: '', banner: '' });
+      else if (k === 'CANCEL') {
+        this.patch({ amount: '', banner: '' });
+        this.setPhase('MENU');
+        return;
+      } else if (k === 'ENTER') {
+        this.confirmTransfer();
+        return;
+      }
+      this.armIdle();
+      return;
+    }
+
     if (ph === 'OLDPIN') {
       if (digit && this.ctx.pinBuf.length < 12) this.ctx.pinBuf += k;
       else if (k === 'CLEAR') this.ctx.pinBuf = '';
@@ -714,7 +805,24 @@ export class AtmEngine {
       this.patch({ banner: `AMOUNT MUST BE A MULTIPLE OF ${minDenom}`, amount: '' });
       return;
     }
-    void this.transact('WD', { amount: amt });
+    this.ctx.pendingWd = { amount: amt };
+    this.setPhase('RECEIPT_OPT');
+  }
+
+  private confirmTransfer() {
+    const amt = parseInt(this.state.amount || '0', 10);
+    const target = this.state.transferTarget.trim();
+    if (!amt || amt <= 0) {
+      sound.error();
+      this.patch({ banner: 'ENTER VALID TRANSFER AMOUNT' });
+      return;
+    }
+    if (!target || target.length < 6) {
+      sound.error();
+      this.setPhase('TRANSFER_ACCT');
+      return;
+    }
+    void this.transact('XFER', { amount: amt, bufB: target });
   }
 
   fdk(k: FdkId) {
@@ -734,14 +842,30 @@ export class AtmEngine {
       this.ctx.pinBuf = '';
       this.patch({ pinLen: 0 });
       this.exit();
+    } else if (ph === 'ACCT_SELECT') {
+      const map: Partial<Record<FdkId, '00' | '10' | '20' | '30'>> = { F: '10', G: '20', H: '30', A: '00' };
+      if (map[k]) {
+        this.patch({ selectedAcctType: map[k]! });
+        this.setPhase('MENU');
+      } else if (k === 'I') {
+        this.ctx.printReceipt = false;
+        this.exit();
+      }
     } else if (ph === 'MENU') {
-      const fast: Partial<Record<FdkId, number>> = { G: 1000, H: 2000, I: 5000 };
+      const fast: Partial<Record<FdkId, number>> = { G: 1000, H: 5000 };
       if (k === 'F') {
         this.startDeposit();
         return;
       }
-      if (fast[k]) void this.transact('WD', { amount: fast[k], fast: true });
-      else if (k === 'A') {
+      if (k === 'I') {
+        this.patch({ transferTarget: '', amount: '', banner: '' });
+        this.setPhase('TRANSFER_ACCT');
+        return;
+      }
+      if (fast[k]) {
+        this.ctx.printReceipt = true;
+        void this.transact('WD', { amount: fast[k], fast: true });
+      } else if (k === 'A') {
         this.patch({ amount: '', banner: '' });
         this.setPhase('AMOUNT');
       } else if (k === 'B') void this.transact('BAL');
@@ -756,6 +880,32 @@ export class AtmEngine {
         this.patch({ amount: '', banner: '' });
         this.setPhase('MENU');
       } else if (k === 'D') this.confirmAmount();
+    } else if (ph === 'RECEIPT_OPT') {
+      if (k === 'I') {
+        this.ctx.pendingWd = null;
+        this.setPhase('AMOUNT');
+      } else if (k === 'A' || k === 'B') {
+        const wd = this.ctx.pendingWd;
+        this.ctx.pendingWd = null;
+        this.ctx.printReceipt = k === 'A';
+        if (wd) void this.transact('WD', { amount: wd.amount, fast: wd.fast });
+      }
+    } else if (ph === 'TRANSFER_ACCT') {
+      if (k === 'I') {
+        this.patch({ transferTarget: '', banner: '' });
+        this.setPhase('MENU');
+      } else if (k === 'D') {
+        if (s.transferTarget.length < 6) {
+          sound.error();
+          this.patch({ banner: 'ENTER 6 TO 19 DIGIT ACCOUNT OR PAN' });
+          return;
+        }
+        this.patch({ amount: '', banner: '' });
+        this.setPhase('TRANSFER_AMT');
+      }
+    } else if (ph === 'TRANSFER_AMT') {
+      if (k === 'I') this.setPhase('TRANSFER_ACCT');
+      else if (k === 'D') this.confirmTransfer();
     } else if (ph === 'DEPOSIT') {
       if (k === 'I') this.depositCancel();
       else if (k === 'B') this.depositAddMore();
@@ -805,68 +955,152 @@ export class AtmEngine {
     if (!s.card) return;
     const sess = this.ctx.session;
     this.ctx.lastKind = kind;
-    this.ctx.lastTitle = { PV: 'PIN CHECK', WD: 'CASH WITHDRAWAL', DEP: 'CASH DEPOSIT', BAL: 'BALANCE INQUIRY', PIN: 'PIN CHANGE', MINI: 'MINI STATEMENT' }[kind];
+    this.ctx.lastTitle = { PV: 'PIN CHECK', WD: 'CASH WITHDRAWAL', DEP: 'CASH DEPOSIT', BAL: 'BALANCE INQUIRY', PIN: 'PIN CHANGE', MINI: 'MINI STATEMENT', XFER: 'FUND TRANSFER' }[kind];
     this.ctx.amount = o.amount ?? 0;
     this.patch({ amount: '' });
     this.setPhase('PROCESSING');
-    const op = { PV: 'PV', WD: o.fast ? 'BA' : 'AA', DEP: 'DP', BAL: 'CA', PIN: 'DA', MINI: 'EA' }[kind];
-    const tranCodeLabel = { PV: '90', WD: '10', DEP: '20', BAL: '31', PIN: '91', MINI: '71' }[kind];
+    const op = { PV: 'PV', WD: o.fast ? 'BA' : 'AA', DEP: 'DP', BAL: 'CA', PIN: 'DA', MINI: 'EA', XFER: 'FT' }[kind];
+    const xferTarget = (o.bufB ?? '').trim();
+    const tranCodeLabel =
+      kind === 'XFER'
+        ? (/^\d{13,19}$/.test(xferTarget) ? '133' : '137')
+        : { PV: '90', WD: '10', DEP: '20', BAL: '31', PIN: '91', MINI: '71' }[kind];
     this.ctx.coord = (this.ctx.coord + 1) % 26;
-    // [atm_chip] EMV CCD: first GENERATE AC (ARQC) - travels in NDC field ICC=
+    // Unified Real-World EMV Chip Tap (HTTP -> Issuer HSM /chip-tap; LOCAL -> EmvKernel)
     let emvApduLog: unknown[] = [];
     let icc: string | undefined;
-    if (kind !== 'PV' && this.ctx.entryMode !== '02') {
-      if (this.ctx.emvActive && this.ctx.emv) {
-        const g = this.ctx.emv.firstGenerateAc(Math.round((o.amount ?? 0) * 100), EMV_TXN_TYPE[kind]);
-        this.updateWalletChipState();
-        this.patch({ chip: { ...this.ctx.emv.snap } });
-        if (!g) {
-          this.log('ERR', 'CHIP DID NOT AGREE TO GO ONLINE - TRANSACTION CANCELLED');
-          this.failTx(kind, 'CARD DECLINED TRANSACTION', ['THE CHIP REFUSED THE TRANSACTION', 'PLEASE CONTACT YOUR BANK'], true);
-          return;
-        }
-        icc = g.iccField;
-        this.log('INFO', `CHIP: FIRST GENERATE AC -> ARQC ${this.ctx.emv.snap.arqc} (ATC ${this.ctx.emv.chip.state.atc}), DE55 DATA SENT TO HOST`);
-        // [atm_chip_sync] format CCD APDU log for Host EMV 4.4 Trace Inspector
-        const ccdApdus = this.ctx.emv.snap.apdu || [];
-        const paired: { step: string; cmd: string; resp: string; sw: string; note: string }[] = [];
-        for (let ai = 0; ai < ccdApdus.length; ai++) {
-          const a = ccdApdus[ai];
-          if (a.dir === 'C') {
-            const r = ccdApdus[ai + 1]?.dir === 'R' ? ccdApdus[ai + 1] : null;
-            paired.push({ step: a.label, cmd: a.hex, resp: r ? r.hex : '', sw: r?.sw || '9000', note: r?.label || '' });
-          }
-        }
-        if (paired.length) emvApduLog = paired;
-      } else {
-        icc = 'ICC=;EM=80';
-      }
-    }
     let emvDe55Hex = '';
-    if (this.emvKernel && !this.ctx.emvActive && this.ctx.entryMode === '02') {
-      const txType9C = { PV: '30', WD: '01', DEP: '21', BAL: '31', PIN: '91', MINI: '31' }[kind];
-      const gen1 = this.emvKernel.runFirstGenerateAc({
-        amountMajor: o.amount ?? 0,
-        txTypeHex: txType9C,
-        onlinePinEntered: Boolean(this.ctx.pinBlockA),
-        atmId: s.atmId
-      });
-      emvDe55Hex = gen1.de55Hex;
-      emvApduLog = gen1.apduLog;
-      this.patch({ emv: this.emvKernel.snapshot() });
-      this.log('TX', `EMV 1ST GEN AC: ARQC=${gen1.arqcHex} ATC=${gen1.atcHex} TVR=${gen1.tvrHex} SK_KCV=${gen1.skKcv}`);
+    let track2ForTx = s.card.track2;
+    let serverChipTapUsed = false;
+    const pref = s.entryModePref || '05';
+    const failSim = s.chipFail || s.emvFaults.chipFail || pref === '80';
+
+    if (kind !== 'PV' && pref !== '02') {
+      if (failSim) {
+        icc = 'ICC=;EM=80';
+      } else if (s.hostMode === 'HTTP') {
+        const base = s.hostUrl.replace(/\/$/, '');
+        const tvrMap: Record<EmvFaultConfig['tvrPreset'], string> = {
+          CLEAN: '0000000000',
+          CVM_FAIL: '0000040000',
+          PIN_LIMIT: '0000020000',
+          EXPIRED: '0100000000'
+        };
+        const tvrHex = tvrMap[s.emvFaults.tvrPreset] || '0000000000';
+        const cvmHex = s.emvFaults.tvrPreset === 'CVM_FAIL' ? '020001' : '020002';
+        try {
+          const tapRes = await fetch(`${base}/api/atm-terminals/chip-tap`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              pan: s.card.pan,
+              amount_minor12: String(Math.round((o.amount ?? 0) * 100)).padStart(12, '0'),
+              currency3: '050',
+              tx_type2: EMV_TXN_TYPE[kind] || '01',
+              terminal_country3: '050',
+              entry_mode: pref,
+              tvr_hex: tvrHex,
+              cvm_results_hex: cvmHex,
+              force_bad_arqc: s.emvFaults.badArqc,
+              force_stale_atc: s.emvFaults.staleAtc
+            })
+          });
+          if (tapRes.ok) {
+            const tap = await tapRes.json();
+            serverChipTapUsed = true;
+            emvDe55Hex = String(tap.de55_hex || '').toUpperCase();
+            icc = `ICC=${emvDe55Hex};EM=${pref}`;
+            if (tap.track2_iso) track2ForTx = `;${String(tap.track2_iso).replace(/^;/, '').replace(/\?$/, '')}?`;
+            const rawTags: Record<string, string> = {};
+            if (tap.decoded_tags && typeof tap.decoded_tags === 'object') {
+              for (const [tk, tv] of Object.entries(tap.decoded_tags as Record<string, { raw?: string }>)) {
+                if (tv?.raw) rawTags[tk] = String(tv.raw);
+              }
+            }
+            const apdus = Array.isArray(tap.apdu_trace)
+              ? tap.apdu_trace.map((a: { step?: string; cmd?: string; resp?: string; sw?: string }, idx: number) => ({
+                  n: idx + 1,
+                  dir: 'C' as const,
+                  hex: String(a.cmd || a.resp || ''),
+                  label: String(a.step || 'APDU'),
+                  sw: String(a.sw || '9000')
+                }))
+              : [];
+            emvApduLog = Array.isArray(tap.apdu_trace) ? tap.apdu_trace : [];
+            const custodyLabel = tap.custody_hsm ? `${tap.issuer_host || 'HOST'} (${tap.custody_hsm})` : (tap.is_offus ? 'OFF-US WAY4 HSM :8002' : 'ON-US HSM :8001');
+            this.patch({
+              card: { ...s.card, track2: track2ForTx },
+              chip: {
+                ...s.chip,
+                reader: 'OK',
+                entryMode: pref,
+                atc: Number(tap.atc_int ?? s.chip.atc ?? 1),
+                arqc: String(tap.arqc_hex || ''),
+                tvrHex: String(tap.tvr_hex || tvrHex),
+                tvr: tap.tvr_hex && tap.tvr_hex !== '0000000000' ? [`TVR ${tap.tvr_hex}`] : ['All EMV checks OK'],
+                cvm: cvmHex === '020001' ? 'Online PIN Failed (020001)' : 'Online PIN Verified (020002)',
+                cvmResultsHex: String(tap.cvm_results_hex || cvmHex),
+                aipHex: String(tap.aip_hex || ''),
+                iadHex: String(tap.iad_hex || ''),
+                cid: '80 (ARQC)',
+                tags: rawTags,
+                apdu: apdus,
+                issuerCustody: custodyLabel,
+                mdkKeyId: String(tap.mdk_key_id || ''),
+                arpcValid: null,
+                arpc: '',
+                secondAc: '',
+                steps: [
+                  ...(s.chip.steps || []).slice(0, 2),
+                  { n: (s.chip.steps?.length || 0) + 1, title: '1st GENERATE AC (Issuer HSM)', ok: true, detail: `ARQC=${tap.arqc_hex} ATC=${tap.atc_hex} Custody=${custodyLabel}` }
+                ]
+              }
+            });
+            this.log('INFO', `CHIP TAP (${custodyLabel}): 1ST GEN AC ARQC=${tap.arqc_hex} (ATC ${tap.atc_hex}) -> DE55 SENT`);
+          }
+        } catch {
+          /* fallback below to local EmvKernel if host /chip-tap unavailable */
+        }
+      }
+      if (!serverChipTapUsed) {
+        if (this.ctx.emvActive && this.ctx.emv) {
+          const g = this.ctx.emv.firstGenerateAc(Math.round((o.amount ?? 0) * 100), EMV_TXN_TYPE[kind]);
+          this.updateWalletChipState();
+          this.patch({ chip: { ...this.ctx.emv.snap, entryMode: pref } });
+          if (!g) {
+            this.log('ERR', 'CHIP DID NOT AGREE TO GO ONLINE - TRANSACTION CANCELLED');
+            this.failTx(kind, 'CARD DECLINED TRANSACTION', ['THE CHIP REFUSED THE TRANSACTION', 'PLEASE CONTACT YOUR BANK'], true);
+            return;
+          }
+          icc = g.iccField;
+          emvDe55Hex = g.iccField.replace(/^ICC=/, '').split(';')[0] || '';
+          this.log('INFO', `CHIP: FIRST GENERATE AC -> ARQC ${this.ctx.emv.snap.arqc} (ATC ${this.ctx.emv.chip.state.atc}), DE55 DATA SENT TO HOST`);
+          const ccdApdus = this.ctx.emv.snap.apdu || [];
+          const paired: { step: string; cmd: string; resp: string; sw: string; note: string }[] = [];
+          for (let ai = 0; ai < ccdApdus.length; ai++) {
+            const a = ccdApdus[ai];
+            if (a.dir === 'C') {
+              const r = ccdApdus[ai + 1]?.dir === 'R' ? ccdApdus[ai + 1] : null;
+              paired.push({ step: a.label, cmd: a.hex, resp: r ? r.hex : '', sw: r?.sw || '9000', note: r?.label || '' });
+            }
+          }
+          if (paired.length) emvApduLog = paired;
+        } else {
+          icc = 'ICC=;EM=80';
+        }
+      }
     }
     const req = buildRequest11({
       luno: s.luno,
       coord: String.fromCharCode(65 + this.ctx.coord),
       // Track 2 goes encrypted under the TEK when the host issued one
-      track2: s.tek ? `TEK1:${tdesCbcEncryptText(s.tek.clear, s.card.track2)}` : s.card.track2,
+      track2: s.tek ? `TEK1:${tdesCbcEncryptText(s.tek.clear, track2ForTx)}` : track2ForTx,
       opcode: op,
       amountMinor: (o.amount ?? 0) * 100,
       pinBuf: this.ctx.pinBlockA,
       bufB: o.bufB ?? '',
-      // buffer C carries the cassette status, counted deposit notes, and EMV DE 55 TLV
-      bufC: `${kind === 'DEP' && o.depNotes ? `DEP=${encodeDepositNotes(o.depNotes)};` : ''}${emvDe55Hex ? `EMV=${emvDe55Hex};` : ''}${this.supplyInfo()}`,
+      // buffer C carries account type, deposit notes, and live cassette status
+      bufC: `${kind !== 'PV' ? `ACCT=${s.selectedAcctType || '00'};` : ''}${kind === 'DEP' && o.depNotes ? `DEP=${encodeDepositNotes(o.depNotes)};` : ''}${emvDe55Hex ? `EMV=${emvDe55Hex};` : ''}${this.supplyInfo()}`,
       tak: this.tak(),
       icc
     });
@@ -904,35 +1138,66 @@ export class AtmEngine {
     this.log('TX', `HOST REPLY [TranCode ${tranCodeLabel}] RC=${rc} ${msg}`);
     // [atm_ndc_enterprise_v4] Detailed NDC Class 4 EJ entry with cassette dispense breakdown
     const _dispStr = r.notes.some((n) => n > 0) ? r.notes.map((n, i) => `C${i + 1}:${n}x${s.cassettes[i]?.denom ?? 0}`).join(' ') : 'NONE';
-    this.log('TX', `NDC C4 [HOST→ATM] SER=${r.serial} NEXT=${r.nextState} FUNC=${r.func} DISPENSE=[${_dispStr}] CARD_FLAG=${r.cardFlag}`);
-    if (this.emvKernel) {
-      const hostEmv = this.adapter().lastEmvReply as { tag_91_value?: string; arqc_verified?: boolean } | null | undefined;
-      const gen2 = this.emvKernel.completeOnlineAndSecondGenAc(rc, hostEmv?.tag_91_value ?? null, hostEmv?.arqc_verified);
-      const snap = this.emvKernel.snapshot();
-      this.patch({ emv: snap, emvHistory: [snap, ...this.state.emvHistory].slice(0, 25) });
-      this.log(
-        'TX',
-        `EMV COMPLETION: HOST_ARQC=${hostEmv?.arqc_verified ? 'OK' : 'N/A'} EXT_AUTH=${gen2.issuerAuthOk ? '9000' : 'SKIP'} 2ND_AC=${gen2.finalCryptogramType}(${gen2.finalCryptogramHex})`
-      );
-      void this.emvKernel.syncChipStateToHost(s.hostMode === 'HTTP' ? s.hostUrl : null);
-    }
+    this.log('TX', `NDC C4 [HOST→ATM] SER=${r.serial} NEXT=${r.nextState} FUNC=${r.func} DISPENSE=[${_dispStr}] CARD_FLAG=${r.cardFlag}${r.update.ROUTE ? ` ROUTE=${r.update.ROUTE}` : ''}${r.update.TXID ? ` TXID=${r.update.TXID}` : ''}`);
 
     if (r.cardFlag === '1') {
       this.capture(msg);
       return;
     }
 
-    // [atm_chip] second GENERATE AC: the chip checks the host's ARPC (issuer authentication) and answers TC or AAC
+    // Post-issuance 2nd GENERATE AC (Server HSM proxy in HTTP mode, or EmvKernel locally)
     let chipRes: { result: 'TC' | 'AAC'; issuerAuth: string } | null = null;
-    if (kind !== 'PV' && this.ctx.emvActive && this.ctx.emv) {
+    const hostEmv = this.adapter().lastEmvReply as { tag_91_value?: string; de55_resp?: string } | null | undefined;
+    const tag91Source = r.update.ICC || hostEmv?.tag_91_value || '';
+    if (kind !== 'PV' && serverChipTapUsed && s.hostMode === 'HTTP' && s.card) {
+      try {
+        const base = s.hostUrl.replace(/\/$/, '');
+        const atcHex = Number(this.state.chip.atc || 1).toString(16).toUpperCase().padStart(4, '0');
+        const sacRes = await fetch(`${base}/api/atm-terminals/chip-second-ac`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            pan: s.card.pan,
+            atc_hex: atcHex,
+            arqc_hex: this.state.chip.arqc || '',
+            tag_91_hex: tag91Source,
+            response_code: rc
+          })
+        });
+        if (sacRes.ok) {
+          const sac = await sacRes.json();
+          const secType: 'TC' | 'AAC' = (sac.second_ac === 'TC' || sac.second_ac_type === 'TC') ? 'TC' : 'AAC';
+          chipRes = { result: secType, issuerAuth: sac.arpc_verified ? 'OK (9000)' : 'FAILED' };
+          this.patch({
+            chip: {
+              ...this.state.chip,
+              arpcValid: Boolean(sac.arpc_verified),
+              arpc: hostEmv?.tag_91_value || tag91Source,
+              secondAc: secType,
+              cid: secType === 'TC' ? '40 (TC)' : '00 (AAC)',
+              tsiHex: String(sac.tsi_hex || 'E800'),
+              tsi: sac.arpc_verified ? ['Issuer Auth Performed', 'Script Processing'] : ['Issuer Auth Failed'],
+              respDe55: r.update.ICC || hostEmv?.de55_resp || '',
+              scriptResults9f5b: Array.isArray(sac.script_results_9f5b) ? sac.script_results_9f5b.join(',') : '',
+              steps: [
+                ...this.state.chip.steps,
+                { n: this.state.chip.steps.length + 1, title: 'Issuer Authentication (Tag 91)', ok: Boolean(sac.arpc_verified), detail: `ARPC ${sac.arpc_verified ? 'Verified' : 'Skipped/Failed'}` },
+                { n: this.state.chip.steps.length + 2, title: '2nd GENERATE AC', ok: secType === 'TC', detail: `Cryptogram=${secType} TSI=${sac.tsi_hex || 'E800'}` }
+              ]
+            }
+          });
+          this.log('INFO', `CHIP: ISSUER AUTH ${chipRes.issuerAuth}; 2ND GENERATE AC -> ${chipRes.result} (TSI=${sac.tsi_hex || 'E800'})`);
+        }
+      } catch { /* fall through */ }
+    } else if (kind !== 'PV' && this.ctx.emvActive && this.ctx.emv) {
       chipRes = this.ctx.emv.secondGenerateAc(rc === '00', r.update.ICC);
       this.updateWalletChipState();
-      this.patch({ chip: { ...this.ctx.emv.snap } });
+      this.patch({ chip: { ...this.ctx.emv.snap, respDe55: r.update.ICC || '' } });
       this.log('INFO', `CHIP: ISSUER AUTHENTICATION ${chipRes.issuerAuth}; SECOND GENERATE AC -> ${chipRes.result}`);
     }
 
     if (kind === 'PV') {
-      if (rc === '00') this.setPhase('MENU');
+      if (rc === '00') this.setPhase(this.state.requireAcctSelect ? 'ACCT_SELECT' : 'MENU');
       else if (rc === '55') {
         sound.error();
         this.patch({ banner: msg });
@@ -947,7 +1212,10 @@ export class AtmEngine {
     }
     if (chipRes && chipRes.result !== 'TC') {   // [atm_chip] host approved but the chip said AAC: cancel and reverse
       this.log('ERR', `CHIP RETURNED AAC AFTER HOST APPROVAL (ISSUER AUTHENTICATION ${chipRes.issuerAuth}) - NOTHING DISPENSED, REVERSAL SENT`);
-      this.sendStatus22('9', `E03;REV=${this.ctx.serial}`);
+      const tvrRev = (this.state.chip.tvrHex || '0000000000').padStart(10, '0').slice(0, 10);
+      const atcRev = Number(this.state.chip.atc || 1).toString(16).toUpperCase().padStart(4, '0');
+      const revEmvTlv = `9505${tvrRev}9F3602${atcRev}`;
+      this.sendStatus22('9', `E03;REV=${this.ctx.serial};EMV=${revEmvTlv}`);
       this.addCash({ event: 'REVERSAL', card: this.state.card ? maskPan(this.state.card.pan) : '-', amount: this.ctx.amount, notes: [0, 0, 0, 0], status: 'FAILED', detail: `CHIP AAC; HOST REVERSAL REF ${this.ctx.serial}` });
       this.failTx(kind, 'TRANSACTION CANCELLED', ['THE CARD CHIP DECLINED THE TRANSACTION', 'YOUR ACCOUNT WILL NOT BE DEBITED'], true);
       return;
@@ -956,7 +1224,7 @@ export class AtmEngine {
     this.ctx.receiptLines = r.receipt;
     if (kind === 'WD') {
       this.ctx.pending = r;
-      this.ctx.printReceipt = true;
+      if (o.fast) this.ctx.printReceipt = true;
       this.log('TX', `WITHDRAWAL (CODE 10) APPROVED ${bdt(this.ctx.amount)}`);
       this.ejectCard('CASH');
     } else if (kind === 'DEP') {
@@ -968,6 +1236,12 @@ export class AtmEngine {
     } else if (kind === 'MINI') {
       this.patch({ info: { title: 'MINI STATEMENT (CODE 71)', lines: r.receipt.slice(1) } });
       this.setPhase('INFO');
+    } else if (kind === 'XFER') {
+      this.showResult(true, `TRANSFER APPROVED (${tranCodeLabel})`, [
+        `TO: ${xferTarget}`,
+        `AMOUNT: ${bdt(this.ctx.amount)}`,
+        r.update.BAL ? `AVAIL BAL: ${bdt(parseInt(r.update.BAL, 10))}` : `REF: ${r.serial}`
+      ], true);
     } else if (kind === 'PIN') {
       this.ctx.pinBlockA = encryptPin(this.ctx.newPin1, this.state.card!.pan, this.state.keys.TPK.clear);
       this.ctx.newPin1 = '';
@@ -1552,7 +1826,10 @@ export class AtmEngine {
         this.log('INFO', `WALLET SEARCH ${maskPan(pan)} FOUND ON HOST${warn}`);
         const found = mk(d.name, d.expiry, d.track2_dd);
         if (d.chip) found.chip = d.chip; // [atm_chip] chip personalisation from the host
-        return { ok: true, message: `Card found on Baobab Host${warn}${d.chip ? ' - EMV chip card' : ''}.`, card: found };
+        found.isOffUs = Boolean(d.is_offus ?? d.off_us);
+        found.hostOrigin = d.host_origin || (found.isOffUs ? 'WAY4_PEER' : 'RAJON_HOST');
+        found.hasEmvChip = Boolean(d.has_emv_chip ?? d.chip);
+        return { ok: true, message: `Card found on ${found.isOffUs ? 'WAY4 Peer' : 'RAJON-HOST'}${warn}${found.hasEmvChip ? ' - EMV chip card' : ''}.`, card: found };
       }
       const sr = await fetch(`${base}/api/atm-terminals/by-atm-id/${encodeURIComponent(this.state.atmId)}/sync`);
       if (sr.ok) {
@@ -1576,8 +1853,61 @@ export class AtmEngine {
   // [atm_chip] EMV 4.4 CCD chip helpers
   // =========================================================================
   setChipFail(v: boolean) {
-    this.patch({ chipFail: v });
+    this.patch({ chipFail: v, emvFaults: { ...this.state.emvFaults, chipFail: v } });
     this.log('INFO', v ? 'CHIP FAILURE SIMULATION ON - NEXT CARD READ FALLS BACK TO MAGSTRIPE' : 'CHIP FAILURE SIMULATION OFF');
+  }
+
+  setEntryModePref(m: EntryModePref) {
+    this.patch({ entryModePref: m });
+    this.persist();
+    const label = { '05': 'Chip Insert (05)', '07': 'Contactless Tap (07)', '02': 'Magstripe (02)', '80': 'Fallback (80)' }[m];
+    this.log('INFO', `CARD INTERFACE MODE -> ${label}`);
+  }
+
+  setEmvFaults(patch: Partial<EmvFaultConfig>) {
+    const next = { ...this.state.emvFaults, ...patch };
+    this.patch({ emvFaults: next, chipFail: next.chipFail });
+    this.log('INFO', `EMV LAB FAULTS UPDATED: chipFail=${next.chipFail} badArqc=${next.badArqc} staleAtc=${next.staleAtc} tvr=${next.tvrPreset}`);
+  }
+
+  setRequireAcctSelect(on: boolean) {
+    this.patch({ requireAcctSelect: on });
+    this.persist();
+  }
+
+  async fetchCardDirectory(): Promise<{ local: WalletCard[]; peer: WalletCard[]; peerReachable: boolean; error?: string }> {
+    const base = this.state.hostUrl.replace(/\/$/, '');
+    if (this.state.hostMode === 'LOCAL') {
+      return {
+        local: this.host.state.accounts.map((a) => ({ pan: a.pan, name: a.name, expiry: a.expiry, addedAt: nowStamp(), hostOrigin: 'LOCAL', isOffUs: false, hasEmvChip: false })),
+        peer: [],
+        peerReachable: false
+      };
+    }
+    try {
+      const res = await fetch(`${base}/api/atm-terminals/card-directory`);
+      if (!res.ok) return { local: [], peer: [], peerReachable: false, error: `HTTP ${res.status}` };
+      const d = await res.json();
+      const mapRow = (r: any, isOff: boolean): WalletCard => ({
+        pan: String(r.pan || ''),
+        name: String(r.cardholder_name || r.name || 'CARDHOLDER'),
+        expiry: String(r.expiry_yymm || r.expiry || '3012').slice(0, 4),
+        addedAt: nowStamp(),
+        hostOrigin: isOff ? 'WAY4_PEER' : 'RAJON_HOST',
+        isOffUs: isOff,
+        bankCode: String(r.bank_code || (isOff ? 'WAY4' : 'RAJON')),
+        accountNumber: String(r.account_number || ''),
+        hasEmvChip: Boolean(r.has_emv_chip)
+      });
+      return {
+        local: (d.local_cards || []).map((r: any) => mapRow(r, false)),
+        peer: (d.peer_cards || []).map((r: any) => mapRow(r, true)),
+        peerReachable: Boolean(d.peer_reachable),
+        error: d.peer_error || undefined
+      };
+    } catch (e) {
+      return { local: [], peer: [], peerReachable: false, error: e instanceof Error ? e.message : String(e) };
+    }
   }
 
   clearChipSession() {
@@ -1875,12 +2205,19 @@ export class AtmEngine {
     const calcTakKcv = kcv(tak);
     const okTpk = calcTpkKcv === f[5].toUpperCase();
     const okTak = calcTakKcv === f[7].toUpperCase();
-    if (!okTpk || !okTak) {
-      this.log('ERR', `KEY CHANGE REJECTED - KCV MISMATCH (TPK ${calcTpkKcv}/${f[5]}, TAK ${calcTakKcv}/${f[7]}). TMK IN EPP DOES NOT MATCH HOST TMK`);
+    let tek: { clear: string; kcv: string } | null = null;
+    let okTek = true;
+    if (f.length >= 10 && isHex(f[8], 32)) {
+      const tekClear = dec(f[8]);
+      tek = { clear: tekClear, kcv: kcv(tekClear) };
+      okTek = tek.kcv === String(f[9] || '').toUpperCase();
+    }
+    if (!okTpk || !okTak || !okTek) {
+      this.log('ERR', `KEY CHANGE REJECTED - KCV MISMATCH (TPK ${calcTpkKcv}/${f[5]}, TAK ${calcTakKcv}/${f[7]}${tek ? `, TEK ${tek.kcv}/${f[9]}` : ''}). TMK IN EPP DOES NOT MATCH HOST TMK`);
       this.sendStatus22('9', 'K01;KEYCHG KCV MISMATCH');
       return {
         ok: false,
-        message: `KCV mismatch (TPK ${okTpk ? 'OK' : `${calcTpkKcv}!=${f[5]}`}, TAK ${okTak ? 'OK' : `${calcTakKcv}!=${f[7]}`}). The TMK loaded in the EPP does not match the TMK tagged to ${this.state.atmId} on Baobab Host.`,
+        message: `KCV mismatch (TPK ${okTpk ? 'OK' : `${calcTpkKcv}!=${f[5]}`}, TAK ${okTak ? 'OK' : `${calcTakKcv}!=${f[7]}`}${!okTek && tek ? `, TEK ${tek.kcv}!=${f[9]}` : ''}). The TMK loaded in the EPP does not match the TMK tagged to ${this.state.atmId} on Baobab Host.`,
       };
     }
     const t = nowStamp();
@@ -1892,13 +2229,14 @@ export class AtmEngine {
         TPK: { name: 'TPK', clear: tpk, kcv: calcTpkKcv, valid: true, method: `HOST EXTENDED KEY CHANGE (3)${keyMeta}`, updated: t },
         TAK: { name: 'TAK', clear: tak, kcv: calcTakKcv, valid: true, method: `HOST EXTENDED KEY CHANGE (3)${keyMeta}`, updated: t },
       },
+      tek: tek ?? this.state.tek,
     });
-    this.log('INFO', `COMMISSIONING STEP 3: TPK (KCV ${calcTpkKcv}) & TAK (KCV ${calcTakKcv}) DECRYPTED UNDER TMK & ACTIVATED${keyMeta}`);
+    this.log('INFO', `COMMISSIONING STEP 3: TPK (KCV ${calcTpkKcv}) & TAK (KCV ${calcTakKcv})${tek ? ` & TEK (KCV ${tek.kcv})` : ''} DECRYPTED UNDER TMK & ACTIVATED${keyMeta}`);
     this.sendStatus22('B', 'KEYCHG OK');
     this.persist();
     return {
       ok: true,
-      message: `Working keys downloaded${keyMeta}: TPK (KCV ${calcTpkKcv}) & TAK (KCV ${calcTakKcv}) decrypted under TMK and verified! Click "4. Put ATM In-Service" to go live.`,
+      message: `Working keys downloaded${keyMeta}: TPK (KCV ${calcTpkKcv}) & TAK (KCV ${calcTakKcv})${tek ? ` & TEK (KCV ${tek.kcv})` : ''} decrypted under TMK and verified! Click "4. Put ATM In-Service" to go live.`,
     };
   }
 
@@ -2319,12 +2657,20 @@ export function fdkLabels(s: AtmState): Partial<Record<FdkId, string>> {
   switch (s.phase) {
     case 'PIN':
       return { D: 'CANCEL' };
+    case 'ACCT_SELECT':
+      return {
+        F: 'SAVINGS (10)',
+        G: 'CURRENT (20)',
+        H: 'CREDIT (30)',
+        I: 'EXIT',
+        A: 'DEFAULT (00)'
+      };
     case 'MENU':
       return {
         F: 'CASH DEPOSIT',
         G: 'FAST CASH 1,000',
-        H: 'FAST CASH 2,000',
-        I: 'FAST CASH 5,000',
+        H: 'FAST CASH 5,000',
+        I: 'FUND TRANSFER',
         A: 'CASH WITHDRAWAL',
         B: 'BALANCE INQUIRY',
         C: 'CHANGE PIN',
@@ -2332,6 +2678,12 @@ export function fdkLabels(s: AtmState): Partial<Record<FdkId, string>> {
       };
     case 'AMOUNT':
       return { I: 'BACK', D: 'CONFIRM' };
+    case 'RECEIPT_OPT':
+      return { A: 'YES - PRINT RECEIPT', B: 'NO - PAPERLESS', I: 'BACK' };
+    case 'TRANSFER_ACCT':
+      return { I: 'BACK', D: 'CONTINUE' };
+    case 'TRANSFER_AMT':
+      return { I: 'BACK', D: 'CONFIRM TRANSFER' };
     case 'DEPOSIT':
       if (s.deposit.status === 'REVIEW') return { I: 'CANCEL DEPOSIT', B: 'ADD MORE NOTES', D: 'CONFIRM DEPOSIT' };
       return s.deposit.status === 'ACCEPTING' || s.deposit.status === 'COUNTING' ? { I: 'CANCEL DEPOSIT', D: 'CONFIRM DEPOSIT' } : {};

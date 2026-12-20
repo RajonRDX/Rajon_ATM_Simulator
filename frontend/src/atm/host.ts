@@ -277,6 +277,29 @@ export class LocalHost implements HostAdapter {
         return this.reply(base, { rc: '00', msg: 'MINI STATEMENT', bal: acct.balance, serial, receipt: lines });
       }
 
+      case 'FT':
+      case 'FA': {
+        const target = (req.bufB || '').trim();
+        if (!target) return this.reply(base, { rc: '76', msg: 'INVALID BENEFICIARY', serial });
+        if (amount <= 0) return this.reply(base, { rc: '13', msg: 'INVALID TRANSFER AMOUNT', serial });
+        if (acct.balance < amount) return this.reply(base, { rc: '51', msg: 'INSUFFICIENT FUNDS', serial });
+        acct.balance -= amount;
+        acct.history.unshift({ t: stamp, desc: `XFER ${target.slice(-6)}`, amount: -amount, bal: acct.balance });
+        const dest = this.account(target);
+        if (dest) {
+          dest.balance += amount;
+          dest.history.unshift({ t: stamp, desc: `XFER FROM ${acct.pan.slice(-4)}`, amount, bal: dest.balance });
+        }
+        this.onChange();
+        return this.reply(base, {
+          rc: '00',
+          msg: 'TRANSFER APPROVED',
+          bal: acct.balance,
+          serial,
+          receipt: ['FUND TRANSFER', `TO: ${target}`, `AMOUNT ${bdt(amount)}`, `AVAIL BAL ${bdt(acct.balance)}`, `REF ${serial}`]
+        });
+      }
+
       default:
         return this.reply(base, { rc: '12', msg: 'INVALID TRANSACTION', serial });
     }

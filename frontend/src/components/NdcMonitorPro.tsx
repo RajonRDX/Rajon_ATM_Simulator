@@ -208,7 +208,18 @@ export function NdcMonitorPanel({ engine }: { engine: AtmEngine }) {
         <div className="mq-conv-h">
           <span className="mq-kind">{c.kind.replace('_', ' ')}</span>
           <span className="mono dim">{c.startedAt}</span>
-          {c.op && <span className="mq-opcode">OP {c.op}</span>}
+          {c.op && <span className="mq-opcode">OP {c.op}{c.tranCode ? ` → TCI ${c.tranCode}` : ''}</span>}
+          {c.route && (
+            <span
+              className="mq-tagchip"
+              style={{
+                background: c.route.includes('WAY4') ? 'rgba(6,182,212,0.18)' : 'rgba(16,185,129,0.18)',
+                color: c.route.includes('WAY4') ? '#67e8f9' : '#6ee7b7'
+              }}
+            >
+              {c.route}
+            </span>
+          )}
           {c.amountMinor !== null && (
             <b className="mono" style={{ color: '#fbbf24' }}>
               ৳{(c.amountMinor / 100).toLocaleString('en-US', { minimumFractionDigits: 2 })}
@@ -220,6 +231,14 @@ export function NdcMonitorPanel({ engine }: { engine: AtmEngine }) {
         </div>
         <div className="mq-conv-b">
           {c.latencyMs !== null && <span className="mq-lat">RTT {c.latencyMs} ms</span>}
+          {c.stan && <span className="mq-tagchip">STAN {c.stan}</span>}
+          {c.rrn && <span className="mq-tagchip">RRN {c.rrn}</span>}
+          {c.txId && <span className="mq-tagchip">TX {c.txId}</span>}
+          {c.de32 && <span className="mq-tagchip">DE32 {c.de32}</span>}
+          {c.entryMode && <span className="mq-tagchip">EM {c.entryMode}</span>}
+          {c.arqc && <span className="mq-tagchip" style={{ color: '#fde68a' }}>ARQC {c.arqc.slice(0, 8)}…</span>}
+          {c.arpc && <span className="mq-tagchip" style={{ color: '#6ee7b7' }}>ARPC 91</span>}
+          {c.secondAc && <span className="mq-tagchip" style={{ color: c.secondAc === 'TC' ? '#4ade80' : '#f87171' }}>2ndAC {c.secondAc}</span>}
           {mix.map((m) => (
             <span key={m.id} className="mq-tagchip" style={{ background: 'rgba(16,185,129,0.18)', color: '#6ee7b7' }}>
               C{m.id}: {m.count}×৳{m.denom}
@@ -485,6 +504,11 @@ export function NdcMonitorPanel({ engine }: { engine: AtmEngine }) {
                             {f.text}
                           </span>
                         ))}
+                        {decoded.find((d) => d.name.includes('Host Updates'))?.meaning.includes('Route ') && (
+                          <span className="mq-flag" style={{ borderColor: '#22d3ee', color: '#67e8f9' }}>
+                            Host Correlation · APTRA 05.02.00
+                          </span>
+                        )}
                       </div>
 
                       {/* Inspector Sub-View Switcher + Parse / Download Actions */}

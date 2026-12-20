@@ -50,10 +50,15 @@ def update_terminal_config(updates: Dict[str, Any]) -> Dict[str, Any]:
     return get_terminal_config()
 
 
-def _forward_to_baobab_host(raw_clean: str, cfg: Dict[str, Any]) -> Optional[str]:
+def _forward_to_baobab_host(
+    raw_clean: str,
+    cfg: Dict[str, Any],
+    meta: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
     '''
-    Forwards raw NDC frame to external Baobab Host Simulator via TCP (2-byte length header)
-    or HTTP POST /api/ndc/raw. Returns raw NDC reply string if Baobab Host responds.
+    Forwards raw NDC frame to external RAJON-HOST Simulator via TCP (2-byte length header)
+    or HTTP POST /ndc (with optional atm_id, luno, emv_de55, emv_apdu_log).
+    Returns {"ndc": raw_reply_str, "emv": optional_emv_dict} if Host responds.
     '''
     mode = (cfg.get("connection_mode") or "HYBRID").upper()
     if mode == "INTERNAL_ONLY":
@@ -73,36 +78,42 @@ def _forward_to_baobab_host(raw_clean: str, cfg: Dict[str, Any]) -> Optional[str
                         resp_bytes = sock.recv(resp_len)
                         reply_str = resp_bytes.decode("latin-1", errors="ignore")
                         log_ej(f"TCP BAOBAB HOST REPLIED ({host_ip}:{host_port})", "HOST", "NETWORK", "INFO")
-                        return reply_str
+                        return {"ndc": reply_str, "emv": None}
         except Exception:
             pass
 
-    # 2. Try HTTP endpoint on Baobab Host (default http://127.0.0.1:8000/ndc)
+    # 2. Try HTTP endpoint on RAJON-HOST (default http://127.0.0.1:8000/ndc)
     host_url = (cfg.get("host_http_url") or "").rstrip("/")
     if host_url and mode in ("HTTP_HOST", "HYBRID"):
+        body: Dict[str, Any] = {"ndc": format_readable_ndc(raw_clean)}
+        if isinstance(meta, dict):
+            for k in ("atm_id", "luno", "emv_de55", "emv_apdu_log"):
+                if meta.get(k) is not None:
+                    body[k] = meta[k]
         for path in ("/ndc", "/api/ndc/raw"):
             try:
-                with httpx.Client(timeout=2.0) as client:
+                with httpx.Client(timeout=8.0) as client:
                     resp = client.post(
                         f"{host_url}{path}",
-                        json={"ndc": format_readable_ndc(raw_clean)}
+                        json=body,
                     )
                     if resp.status_code == 200:
                         data = resp.json()
                         if data.get("ndc"):
-                            log_ej(f"HTTP BAOBAB HOST REPLIED ({host_url}{path})", "HOST", "NETWORK", "INFO")
-                            return from_readable_ndc(data["ndc"])
+                            log_ej(f"HTTP RAJON-HOST REPLIED ({host_url}{path})", "HOST", "NETWORK", "INFO")
+                            return {
+                                "ndc": from_readable_ndc(data["ndc"]),
+                                "emv": data.get("emv"),
+                            }
             except Exception:
                 continue
 
     return None
 
 
-def process_ndc_gateway_frame(ndc_input: str) -> Optional[str]:
+def process_ndc_gateway_frame_ext(ndc_input: str, meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     '''
-    Main Gateway Entrypoint for `POST /ndc` from the 3D ATM Frontend.
-    Accepts `<FS>`-tagged or raw NDC string, logs trace, relays to Baobab Host if online,
-    or authorizes against SQLite + 3DES/HSM crypto engine.
+    Extended Gateway Entrypoint returning {"ndc": readable_str_or_None, "emv": dict_or_None}.
     '''
     global TX_COUNTER
     cfg = get_terminal_config()
@@ -119,18 +130,33 @@ def process_ndc_gateway_frame(ndc_input: str) -> Optional[str]:
         parsed_fields=parsed
     )
 
-    # First check if external Baobab Host handles it directly
-    ext_reply = _forward_to_baobab_host(raw_clean, cfg)
-    if ext_reply:
+    # First check if external RAJON-HOST handles it directly
+    ext_res = _forward_to_baobab_host(raw_clean, cfg, meta=meta)
+    if ext_res and ext_res.get("ndc"):
+        ext_reply = ext_res["ndc"]
         record_ndc_trace(
             direction="HOST -> ATM",
             msg_class="4",
             msg_subclass="2",
-            summary="Baobab External Host NDC Reply",
+            summary="RAJON-HOST External NDC Reply",
             raw_msg=ext_reply,
-            parsed_fields={"source": "BAOBAB_HOST"}
+            parsed_fields={"source": "RAJON_HOST", "emv": ext_res.get("emv")}
         )
-        return format_readable_ndc(ext_reply)
+        return {"ndc": format_readable_ndc(ext_reply), "emv": ext_res.get("emv")}
+
+    ndc_local = _process_local_gateway_frame(raw_clean, parsed, msg_type)
+    return {"ndc": ndc_local, "emv": None}
+
+
+def process_ndc_gateway_frame(ndc_input: str) -> Optional[str]:
+    '''
+    Main Gateway Entrypoint for `POST /ndc` from the 3D ATM Frontend.
+    '''
+    return process_ndc_gateway_frame_ext(ndc_input).get("ndc")
+
+
+def _process_local_gateway_frame(raw_clean: str, parsed: Dict[str, Any], msg_type: str) -> Optional[str]:
+    global TX_COUNTER
 
     # Handle Unsolicited Status (12)
     if msg_type == "12":

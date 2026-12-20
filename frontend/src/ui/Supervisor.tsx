@@ -88,6 +88,7 @@ export function Supervisor({
   const [atmIdInput, setAtmIdInput] = useState(st.atmId || (import.meta.env?.VITE_ATM_ID || 'BASIA001').trim());
   const [hostMode, setHostMode] = useState<'LOCAL' | 'HTTP'>(st.hostMode);
   const [hostTerminals, setHostTerminals] = useState<any[]>([]);
+  const [peerStatus, setPeerStatus] = useState<{ reachable: boolean; count: number }>({ reachable: false, count: 0 });
   const [syncing, setSyncing] = useState(false);
   const [renderUrlInput, setRenderUrlInput] = useState(ka.backendUrl);
   const [pingIntervalInput, setPingIntervalInput] = useState(ka.intervalSec);
@@ -135,11 +136,19 @@ export function Supervisor({
   })();
 
   const fetchAvailableHostTerminals = async (baseUrl: string) => {
+    const clean = baseUrl.replace(/\/$/, '');
     try {
-      const r = await fetch(`${baseUrl.replace(/\/$/, '')}/api/atm-terminals`);
+      const [r, dr] = await Promise.all([
+        fetch(`${clean}/api/atm-terminals`),
+        fetch(`${clean}/api/atm-terminals/card-directory`).catch(() => null)
+      ]);
       if (r.ok) {
         const d = await r.json();
         setHostTerminals(d.items || []);
+      }
+      if (dr && dr.ok) {
+        const dd = await dr.json();
+        setPeerStatus({ reachable: Boolean(dd.peer_reachable), count: Array.isArray(dd.peer_cards) ? dd.peer_cards.length : 0 });
       }
     } catch {
       /* ignore offline */
@@ -379,6 +388,51 @@ export function Supervisor({
           </div>
 
           <div className="form col">
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginBottom: 4 }}>
+              <span className="dim" style={{ fontSize: 11 }}>Presets:</span>
+              <button
+                className="btn sm ghost"
+                onClick={() => {
+                  const u = 'http://127.0.0.1:8000';
+                  setUrl(u);
+                  setHostMode('HTTP');
+                  engine.setHost('HTTP', u, atmIdInput);
+                  void fetchAvailableHostTerminals(u);
+                  showFeedback(true, `Preset -> Local RAJON-HOST (${u})`);
+                }}
+              >
+                Local RAJON-HOST (:8000)
+              </button>
+              <button
+                className="btn sm ghost"
+                onClick={() => {
+                  const u = 'https://baobab-backend-uxgz.onrender.com';
+                  setUrl(u);
+                  setHostMode('HTTP');
+                  engine.setHost('HTTP', u, atmIdInput);
+                  showFeedback(true, `Preset -> Cloud Render (${u})`);
+                }}
+              >
+                Cloud Render
+              </button>
+              <button
+                className="btn sm ghost"
+                onClick={() => {
+                  setHostMode('LOCAL');
+                  engine.setHost('LOCAL', url, atmIdInput);
+                  showFeedback(true, 'Preset -> Embedded Sandbox (LOCAL)');
+                }}
+              >
+                Embedded Sandbox
+              </button>
+              <span
+                className={`pill ${peerStatus.reachable ? 'OK' : 'EMPTY'}`}
+                style={{ marginLeft: 'auto', fontSize: 10 }}
+              >
+                WAY4 H2H: {peerStatus.reachable ? `REACHABLE (${peerStatus.count} cards)` : 'OFFLINE'}
+              </span>
+            </div>
+
             <label>
               Baobab Host Base URL (Port 8000 or Render URL)
               <div className="row">
@@ -427,6 +481,15 @@ export function Supervisor({
                 <option value="HTTP">LIVE BAOBAB HOST (HTTP POST /ndc — Codes 90, 10, 20, 31, 71, 91)</option>
                 <option value="LOCAL">EMBEDDED STANDALONE HOST (Offline Sandbox)</option>
               </select>
+            </label>
+
+            <label style={{ flexDirection: 'row', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={st.requireAcctSelect}
+                onChange={(e) => engine.setRequireAcctSelect(e.target.checked)}
+              />
+              <span>Require Account Selection after PIN (ACCT=10/20/30/00 in NDC Buffer C)</span>
             </label>
 
             <div className="btns">

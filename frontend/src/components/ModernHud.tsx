@@ -58,6 +58,7 @@ export function HudBar({ engine }: { engine: AtmEngine }) {
       <div className="mq-stat"><span>APPROVAL</span><b className={stats.approvalRate !== null && stats.approvalRate < 70 ? 'bad' : 'good'}>{stats.approvalRate === null ? '-' : stats.approvalRate + '%'}</b></div>
       <div className="mq-stat"><span>HOST RTT</span><b>{stats.latency ? stats.latency.avg + ' ms' : '-'}</b></div>
       <div className="mq-stat"><span>HOST</span><b className={st.hostOnline ? 'good' : 'bad'}>{st.hostOnline ? st.hostMode : 'DOWN'}</b></div>
+      <div className="mq-stat"><span>EMV</span><b style={{ color: '#67e8f9' }}>{st.entryModePref || '05'}</b></div>
       <div className="mq-hud-sep" />
       <div className="mq-accent" title="Accent colour">
         {ACCENTS.map((a) => <i key={a.id} className={accent === a.id ? 'on' : ''} style={{ background: a.color }} onClick={() => pick(a.id)} />)}

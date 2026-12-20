@@ -29,7 +29,7 @@ export const ATM_TERMINAL: TermConfig = {
 
 export interface ChipSessionSnapshot {
   reader: 'IDLE' | 'READING' | 'OK' | 'FALLBACK' | 'ERROR';
-  entryMode: '05' | '80' | '02' | '';
+  entryMode: '05' | '07' | '80' | '02' | '';
   card: { label: string; aid: string; pan: string; psn: string; expiry: string; scheme: string; name: string } | null;
   apdu: ApduLine[];
   steps: KernelStep[];
@@ -51,11 +51,19 @@ export interface ChipSessionSnapshot {
   secondAc: '' | 'TC' | 'AAC';
   lab: { sessionKey?: string; mk?: string; input?: string };
   error: string;
+  issuerCustody?: string;
+  mdkKeyId?: string;
+  respDe55?: string;
+  cvmResultsHex?: string;
+  aipHex?: string;
+  iadHex?: string;
+  scriptResults9f5b?: string;
 }
 
 export const emptySession = (): ChipSessionSnapshot => ({
   reader: 'IDLE', entryMode: '', card: null, apdu: [], steps: [], tags: {}, aip: [], atc: 0, pinTries: 0, tvr: [], tvrHex: '', tsi: [], tsiHex: '', cvm: '', cid: '',
-  arqc: '', iad: null, arpcValid: null, arpc: '', csu: null, secondAc: '', lab: {}, error: ''
+  arqc: '', iad: null, arpcValid: null, arpc: '', csu: null, secondAc: '', lab: {}, error: '',
+  issuerCustody: '', mdkKeyId: '', respDe55: '', cvmResultsHex: '', aipHex: '', iadHex: '', scriptResults9f5b: ''
 });
 
 const hex = (n: number, w: number) => n.toString(16).padStart(w, '0').toUpperCase();
